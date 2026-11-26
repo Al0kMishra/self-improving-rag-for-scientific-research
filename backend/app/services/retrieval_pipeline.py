@@ -13,7 +13,14 @@ from app.services.embeddings import Embedder
 from app.services.feedback_scores import feedback_scores
 from app.services.indexer import Indexer
 from app.services.paper_retrieval import PaperRetriever, RetrievalResult
-from app.services.ranking import BASELINE_WEIGHTS, Candidate, ScoredChunk, score_candidates, select_top
+from app.services.ranking import (
+    BASELINE_WEIGHTS,
+    Candidate,
+    ScoredChunk,
+    adapt_weights_for_query,
+    score_candidates,
+    select_top,
+)
 from app.services.vector_store import VectorStore
 from app.services.weights import RankingWeights, current_weights
 
@@ -100,12 +107,25 @@ class RetrievalPipeline:
             self.settings.feedback_similarity_threshold,
             exclude_query_id,
             experiment_run,
+            paper_feedback_weight=self.settings.paper_feedback_weight if mode == "proposed" else 0.0,
         )
         if mode == "proposed":
-            weights = current_weights(session, self.settings, experiment_run)
+            base_weights = current_weights(session, self.settings, experiment_run)
+            weights = adapt_weights_for_query(
+                base_weights, text, self.settings.alpha_min, self.settings.weight_max
+            )
+            calibration_floor = self.settings.semantic_calibration_floor
         else:
             weights = BASELINE_WEIGHTS
-        scored = score_candidates(candidates, weights, feedback, utcnow(), self.settings.recency_half_life_days)
+            calibration_floor = None
+        scored = score_candidates(
+            candidates,
+            weights,
+            feedback,
+            utcnow(),
+            self.settings.recency_half_life_days,
+            semantic_calibration_floor=calibration_floor,
+        )
         selected = select_top(scored, self.settings.retrieval_top_k, self.settings.max_chunks_per_paper)
         timings["ranking"] = (time.perf_counter() - started) * 1000
         timings["total"] = sum(timings.values())
@@ -117,6 +137,31 @@ class RetrievalPipeline:
             query_vector=query_vector,
             weights=weights,
             candidates=scored,
+            selected=selected,
+            chunks=chunks,
+            timings_ms=timings,
+        )
+
+    def merge(self, primary: RetrievalOutcome, secondary: RetrievalOutcome) -> RetrievalOutcome:
+        by_chunk: dict[str, ScoredChunk] = {item.chunk_id: item for item in primary.candidates}
+        for item in secondary.candidates:
+            existing = by_chunk.get(item.chunk_id)
+            if existing is None or item.final > existing.final:
+                by_chunk[item.chunk_id] = item
+        merged_candidates = list(by_chunk.values())
+        selected = select_top(merged_candidates, self.settings.retrieval_top_k, self.settings.max_chunks_per_paper)
+        chunks = {**primary.chunks, **secondary.chunks}
+        timings = {
+            key: primary.timings_ms.get(key, 0.0) + secondary.timings_ms.get(key, 0.0)
+            for key in set(primary.timings_ms) | set(secondary.timings_ms)
+        }
+        return RetrievalOutcome(
+            mode=primary.mode,
+            arxiv=primary.arxiv,
+            processing=primary.processing,
+            query_vector=primary.query_vector,
+            weights=primary.weights,
+            candidates=merged_candidates,
             selected=selected,
             chunks=chunks,
             timings_ms=timings,

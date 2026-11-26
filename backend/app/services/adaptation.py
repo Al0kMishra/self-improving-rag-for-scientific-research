@@ -5,11 +5,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.models import QueryRecord, WeightSnapshot
-from app.services.weights import RankingWeights, current_weights
+from app.services.weights import RankingWeights, current_weights, initial_weights
 
 logger = logging.getLogger(__name__)
 
 COMPONENTS = ("semantic", "recency", "feedback")
+WEIGHT_ATTRS = {"semantic": "alpha", "recency": "beta", "feedback": "gamma"}
 
 
 @dataclass
@@ -45,11 +46,26 @@ def slope(values: list[float], labels: list[float]) -> float:
     return covariance / variance
 
 
-def project_to_bounds(weights: list[float], low: float, high: float) -> list[float]:
-    def clipped(shift: float) -> list[float]:
-        return [min(max(w - shift, low), high) for w in weights]
+def pairwise_margin(values: list[float], labels: list[float]) -> float:
+    total_gap = 0.0
+    weighted_diff = 0.0
+    for i, label_i in enumerate(labels):
+        for j, label_j in enumerate(labels):
+            if label_i > label_j:
+                gap = label_i - label_j
+                total_gap += gap
+                weighted_diff += (values[i] - values[j]) * gap
+    if total_gap < 1e-12:
+        return 0.0
+    return weighted_diff / total_gap
 
-    lower, upper = min(weights) - high, max(weights) - low
+
+def project_to_asymmetric_bounds(weights: list[float], lows: list[float], highs: list[float]) -> list[float]:
+    def clipped(shift: float) -> list[float]:
+        return [min(max(w - shift, low), high) for w, low, high in zip(weights, lows, highs)]
+
+    lower = min(w - high for w, high in zip(weights, highs))
+    upper = max(w - low for w, low in zip(weights, lows))
     for _ in range(100):
         shift = (lower + upper) / 2
         if sum(clipped(shift)) > 1.0:
@@ -59,6 +75,10 @@ def project_to_bounds(weights: list[float], low: float, high: float) -> list[flo
     return clipped((lower + upper) / 2)
 
 
+def project_to_bounds(weights: list[float], low: float, high: float) -> list[float]:
+    return project_to_asymmetric_bounds(weights, [low] * len(weights), [high] * len(weights))
+
+
 def compute_update(
     weights: RankingWeights,
     chunks: list[LabelledChunk],
@@ -66,6 +86,9 @@ def compute_update(
     low: float,
     high: float,
     min_labels: int,
+    alpha_min: float | None = None,
+    prior: RankingWeights | None = None,
+    prior_strength: float = 0.0,
 ) -> Update:
     slopes = {name: 0.0 for name in COMPONENTS}
 
@@ -79,17 +102,25 @@ def compute_update(
         return unchanged("all labelled chunks have the same relevance, no contrast to learn from")
 
     slopes = {name: slope([getattr(c, name) for c in chunks], labels) for name in COMPONENTS}
-    positive = {name: max(value, 0.0) for name, value in slopes.items()}
+    margins = {name: pairwise_margin([getattr(c, name) for c in chunks], labels) for name in COMPONENTS}
+    positive = {name: max(0.5 * slopes[name] + 0.5 * margins[name], 0.0) for name in COMPONENTS}
     total = sum(positive.values())
     if total < 1e-9:
         return unchanged("no component scored higher on relevant chunks")
 
     target = {name: value / total for name, value in positive.items()}
+    if prior is not None and prior_strength > 0:
+        target = {
+            name: (1 - prior_strength) * target[name] + prior_strength * getattr(prior, WEIGHT_ATTRS[name])
+            for name in COMPONENTS
+        }
+    effective_lr = learning_rate * min(1.0, len(chunks) / 8.0) if prior_strength > 0 else learning_rate
     current = [weights.alpha, weights.beta, weights.gamma]
-    blended = [(1 - learning_rate) * w + learning_rate * target[name] for w, name in zip(current, COMPONENTS)]
-    alpha, beta, gamma = project_to_bounds(blended, low, high)
+    blended = [(1 - effective_lr) * w + effective_lr * target[name] for w, name in zip(current, COMPONENTS)]
+    lows = [alpha_min if alpha_min is not None else low, low, low]
+    alpha, beta, gamma = project_to_asymmetric_bounds(blended, lows, [high, high, high])
     return Update(
-        weights, RankingWeights(alpha, beta, gamma), slopes, target, learning_rate, len(chunks),
+        weights, RankingWeights(alpha, beta, gamma), slopes, target, effective_lr, len(chunks),
         "moved toward the components that separate relevant from irrelevant evidence",
     )
 
@@ -127,6 +158,9 @@ class WeightAdapter:
             self.settings.weight_min,
             self.settings.weight_max,
             self.settings.adaptation_min_labels,
+            alpha_min=self.settings.alpha_min,
+            prior=initial_weights(self.settings),
+            prior_strength=self.settings.weight_prior_strength,
         )
         if update.changed:
             session.add(

@@ -91,14 +91,21 @@ class Settings(BaseSettings):
     alpha_init: float = Field(0.70, ge=0, le=1)
     beta_init: float = Field(0.15, ge=0, le=1)
     gamma_init: float = Field(0.15, ge=0, le=1)
+    alpha_min: float = Field(0.45, ge=0, le=1)
     weight_min: float = Field(0.05, ge=0, le=1)
     weight_max: float = Field(0.90, ge=0, le=1)
     weight_learning_rate: float = Field(0.10, gt=0, le=0.5)
+    weight_prior_strength: float = Field(0.25, ge=0, le=1)
     adaptation_min_labels: int = Field(3, ge=2)
     recency_half_life_days: float = Field(365.0, gt=0)
     max_chunks_per_paper: int = Field(3, ge=1)
     feedback_prior_strength: float = Field(2.0, gt=0)
     feedback_similarity_threshold: float = Field(0.3, ge=0, lt=1)
+    paper_feedback_weight: float = Field(0.25, ge=0, le=1)
+    semantic_calibration_floor: float = Field(0.20, ge=0, lt=1)
+    self_refine_max_retries: int = Field(1, ge=0, le=3)
+    self_refine_min_groundedness: float = Field(0.75, ge=0, le=1)
+    self_refine_min_coverage: float = Field(0.60, ge=0, le=1)
 
     @model_validator(mode="after")
     def check_consistency(self) -> "Settings":
@@ -110,6 +117,10 @@ class Settings(BaseSettings):
             raise ValueError("weight_min must be smaller than weight_max")
         if not 3 * self.weight_min <= 1 <= 3 * self.weight_max:
             raise ValueError("weight bounds make alpha + beta + gamma = 1 impossible")
+        if not self.weight_min <= self.alpha_min <= self.weight_max:
+            raise ValueError("alpha_min must be within [weight_min, weight_max]")
+        if self.alpha_min + 2 * self.weight_min > 1 + 1e-6:
+            raise ValueError("alpha_min + 2 * weight_min cannot exceed 1")
         for name in ("alpha_init", "beta_init", "gamma_init"):
             value = getattr(self, name)
             if not self.weight_min <= value <= self.weight_max:

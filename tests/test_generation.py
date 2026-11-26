@@ -319,3 +319,70 @@ def test_separate_judge_without_key_is_rejected():
     with pytest.raises(ValidationError, match="EVALUATOR_API_KEY"):
         Settings(_env_file=None, llm_provider="openai_compatible", llm_base_url="https://api.x.ai/v1",
                  llm_api_key="x", evaluator_provider="anthropic", evaluator_model="claude-opus-5")
+
+
+def test_self_refinement_reformulates_when_coverage_is_low(rag_client):
+    rag_client.llm.responses = [
+        {"answer": "Draft models propose tokens [1].", "insufficient_evidence": False},
+        {"query": "speculative decoding speedup verification"},
+        {"answer": "Draft models propose tokens [1] and achieve 2x speedup [2].", "insufficient_evidence": False},
+    ]
+    rag_client.judge.responses = [
+        lambda prompt: {
+            "chunks": [{"evidence": 1, "relevance": "relevant", "reason": "r"}],
+            "claims": [{"claim": 1, "factual": True, "citations": [{"evidence": 1, "verdict": "supported", "reason": "ok"}]}],
+            "aspects": [{"aspect": "mechanism", "covered": True}, {"aspect": "speedup", "covered": False}],
+            "answer_relevance": 2,
+            "answer_relevance_reason": "missing speedup",
+            "summary": "partial",
+        },
+        lambda prompt: {
+            "chunks": [{"evidence": 1, "relevance": "relevant", "reason": "r"}, {"evidence": 2, "relevance": "relevant", "reason": "r"}],
+            "claims": [
+                {"claim": 1, "factual": True, "citations": [{"evidence": 1, "verdict": "supported", "reason": "ok"}]},
+                {"claim": 2, "factual": True, "citations": [{"evidence": 2, "verdict": "supported", "reason": "ok"}]},
+            ],
+            "aspects": [{"aspect": "mechanism", "covered": True}, {"aspect": "speedup", "covered": True}],
+            "answer_relevance": 4,
+            "answer_relevance_reason": "complete",
+            "summary": "good",
+        },
+    ]
+    body = rag_client.post("/api/query", json={"query": "How does speculative decoding work?"}).json()
+    assert body["reformulated_text"] == "speculative decoding speedup verification"
+    assert body["evaluation"]["evidence_coverage"] == 1.0
+    assert body["evaluation"]["answer_relevance"] == 1.0
+
+
+def test_self_refinement_revises_when_grounding_is_low(rag_client):
+    rag_client.llm.responses = [
+        {"answer": "Draft models propose tokens [1]. Speedups are 10x.", "insufficient_evidence": False},
+        {"answer": "Draft models propose tokens [1].", "insufficient_evidence": False},
+    ]
+    rag_client.judge.responses = [
+        lambda prompt: {
+            "chunks": [{"evidence": 1, "relevance": "relevant", "reason": "r"}],
+            "claims": [
+                {"claim": 1, "factual": True, "citations": [{"evidence": 1, "verdict": "supported", "reason": "ok"}]},
+                {"claim": 2, "factual": True, "citations": []},
+            ],
+            "aspects": [{"aspect": "mechanism", "covered": True}],
+            "answer_relevance": 3,
+            "answer_relevance_reason": "uncited claim",
+            "summary": "needs grounding",
+        },
+        lambda prompt: {
+            "chunks": [{"evidence": 1, "relevance": "relevant", "reason": "r"}],
+            "claims": [
+                {"claim": 1, "factual": True, "citations": [{"evidence": 1, "verdict": "supported", "reason": "ok"}]},
+            ],
+            "aspects": [{"aspect": "mechanism", "covered": True}],
+            "answer_relevance": 4,
+            "answer_relevance_reason": "grounded",
+            "summary": "good",
+        },
+    ]
+    body = rag_client.post("/api/query", json={"query": "How does speculative decoding work?"}).json()
+    assert body["reformulated_text"] is None
+    assert body["uncited_claims"] == 0
+    assert body["evaluation"]["groundedness"] == 1.0

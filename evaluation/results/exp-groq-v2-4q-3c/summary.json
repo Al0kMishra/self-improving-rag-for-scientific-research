@@ -1,0 +1,178 @@
+{
+  "experiment_run": "exp-groq-v2-4q-3c",
+  "cycles": [
+    {
+      "cycle": 0,
+      "mode": "baseline",
+      "phase": "train",
+      "queries": 4,
+      "evaluated": 4,
+      "means": {
+        "retrieval_precision": 0.625,
+        "retrieval_relevance": 0.734375,
+        "groundedness": 0.6729166666666667,
+        "citation_accuracy": 0.7547619047619047,
+        "answer_relevance": 0.75,
+        "evidence_coverage": 0.9,
+        "overall": 0.7395089285714286
+      },
+      "mean_latency_ms": 53511.91832500012,
+      "mean_generation_ms": 30047.999900000148
+    },
+    {
+      "cycle": 0,
+      "mode": "proposed",
+      "phase": "train",
+      "queries": 4,
+      "evaluated": 4,
+      "means": {
+        "retrieval_precision": 0.71875,
+        "retrieval_relevance": 0.828125,
+        "groundedness": 0.953125,
+        "citation_accuracy": 0.9415178571428572,
+        "answer_relevance": 0.875,
+        "evidence_coverage": 1.0,
+        "overall": 0.8860863095238095
+      },
+      "mean_latency_ms": 62738.84285000008,
+      "mean_generation_ms": 29765.16577500024
+    },
+    {
+      "cycle": 1,
+      "mode": "proposed",
+      "phase": "train",
+      "queries": 4,
+      "evaluated": 3,
+      "means": {
+        "retrieval_precision": 0.625,
+        "retrieval_relevance": 0.6875,
+        "groundedness": 0.9722222222222222,
+        "citation_accuracy": 0.9722222222222222,
+        "answer_relevance": 0.9166666666666666,
+        "evidence_coverage": 0.8333333333333334,
+        "overall": 0.8344907407407408
+      },
+      "mean_latency_ms": 83100.15387500016,
+      "mean_generation_ms": 36949.42570000012
+    },
+    {
+      "cycle": 2,
+      "mode": "proposed",
+      "phase": "train",
+      "queries": 4,
+      "evaluated": 4,
+      "means": {
+        "retrieval_precision": 0.71875,
+        "retrieval_relevance": 0.8125,
+        "groundedness": 0.9583333333333334,
+        "citation_accuracy": 0.96875,
+        "answer_relevance": 0.9375,
+        "evidence_coverage": 1.0,
+        "overall": 0.8993055555555556
+      },
+      "mean_latency_ms": 106431.2354999995,
+      "mean_generation_ms": 39360.70132499981
+    },
+    {
+      "cycle": 3,
+      "mode": "baseline",
+      "phase": "test",
+      "queries": 2,
+      "evaluated": 1,
+      "means": {
+        "retrieval_precision": 0.625,
+        "retrieval_relevance": 0.8125,
+        "groundedness": 0.875,
+        "citation_accuracy": 1.0,
+        "answer_relevance": 1.0,
+        "evidence_coverage": 1.0,
+        "overall": 0.8854166666666666
+      },
+      "mean_latency_ms": 133148.97499999963,
+      "mean_generation_ms": 25098.660999999993
+    },
+    {
+      "cycle": 3,
+      "mode": "proposed",
+      "phase": "test",
+      "queries": 3,
+      "evaluated": 1,
+      "means": {
+        "retrieval_precision": 0.875,
+        "retrieval_relevance": 0.9375,
+        "groundedness": 1.0,
+        "citation_accuracy": 1.0,
+        "answer_relevance": 1.0,
+        "evidence_coverage": 1.0,
+        "overall": 0.96875
+      },
+      "mean_latency_ms": 353570.86450000014,
+      "mean_generation_ms": 83569.25910000033
+    }
+  ],
+  "weights": [
+    {
+      "cycle": -1,
+      "alpha": 0.7,
+      "beta": 0.15,
+      "gamma": 0.15
+    },
+    {
+      "cycle": 0,
+      "alpha": 0.685975,
+      "beta": 0.19451250000000003,
+      "gamma": 0.11951250000000004
+    },
+    {
+      "cycle": 1,
+      "alpha": 0.5811545942295652,
+      "beta": 0.1699073295593107,
+      "gamma": 0.2489380762111243
+    },
+    {
+      "cycle": 2,
+      "alpha": 0.4729309342352217,
+      "beta": 0.1454034408038681,
+      "gamma": 0.38166562496091033
+    },
+    {
+      "cycle": 3,
+      "alpha": 0.4729309342352217,
+      "beta": 0.1454034408038681,
+      "gamma": 0.38166562496091033
+    }
+  ],
+  "retrieval_change": [
+    {
+      "cycle": 1,
+      "mean_topk_jaccard_vs_previous": 1.0,
+      "questions": 4
+    },
+    {
+      "cycle": 2,
+      "mean_topk_jaccard_vs_previous": 0.9444444444444444,
+      "questions": 4
+    }
+  ],
+  "config": {
+    "questions": 4,
+    "cycles": 3,
+    "baseline_cycles": 1,
+    "test": "paraphrase",
+    "test_limit": 4,
+    "llm": "openai_compatible:openai/gpt-oss-20b",
+    "evaluator": "openai_compatible:openai/gpt-oss-20b",
+    "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+    "top_k": 8,
+    "initial_weights": [
+      0.7,
+      0.15,
+      0.15
+    ],
+    "weight_bounds": [
+      0.05,
+      0.9
+    ],
+    "learning_rate": 0.1
+  }
+}

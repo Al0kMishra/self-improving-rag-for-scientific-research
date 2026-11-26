@@ -1,5 +1,7 @@
 import json
 import logging
+import re
+import time
 from typing import Protocol, TypeVar
 
 import httpx
@@ -84,6 +86,18 @@ class OpenAICompatibleLLM:
         self.url = f"{endpoint.base_url.rstrip('/')}/chat/completions"
         self.json_mode = True
 
+    def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
+        header = response.headers.get("retry-after")
+        if header:
+            try:
+                return min(max(float(header), 1.0), 45.0)
+            except ValueError:
+                pass
+        match = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)s", response.text, re.IGNORECASE)
+        if match:
+            return min(max(float(match.group(1)) + 0.5, 1.0), 45.0)
+        return min(5.0 * (attempt + 1), 30.0)
+
     def _complete(self, messages: list[dict]) -> str:
         payload = {
             "model": self.model,
@@ -93,10 +107,19 @@ class OpenAICompatibleLLM:
         }
         if self.json_mode:
             payload["response_format"] = {"type": "json_object"}
-        try:
-            response = self.http.post(self.url, json=payload)
-        except httpx.HTTPError as exc:
-            raise LLMError(f"cannot reach {self.url}: {exc}") from exc
+        response = None
+        for attempt in range(5):
+            try:
+                response = self.http.post(self.url, json=payload)
+            except httpx.HTTPError as exc:
+                raise LLMError(f"cannot reach {self.url}: {exc}") from exc
+            if response.status_code in (429, 503) and attempt < 4:
+                delay = self._retry_delay(response, attempt)
+                logger.info("LLM rate limited (%s), retrying in %.1fs", response.status_code, delay)
+                time.sleep(delay)
+                continue
+            break
+        assert response is not None
         if response.status_code == 400 and self.json_mode:
             logger.info("endpoint rejected JSON mode, retrying with the schema in the prompt only")
             self.json_mode = False

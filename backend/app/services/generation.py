@@ -20,12 +20,29 @@ cite nothing.
 - Write two to four concise paragraphs of plain prose without headings or bullet lists."""
 
 
+REFORMULATE_PROMPT = """You reformulate scientific research questions into concise, high-recall arXiv search queries.
+Given the original question and what information was missing from initial results, produce a focused \
+search query using alternative technical terms, synonyms, or subtopic keywords that will retrieve the \
+missing evidence."""
+
+REVISE_PROMPT = """You are revising a research assistant's answer to fix grounding and citation issues.
+Rules:
+- Use only the numbered evidence excerpts supplied. Remove or qualify any claim not supported by an excerpt.
+- End every factual sentence with accurate [n] citation markers that directly support that sentence.
+- Never cite an evidence number that was not supplied.
+- Address the evaluator's specific critique concisely in plain prose without headings or bullet lists."""
+
+
 class GeneratedAnswer(BaseModel):
     answer: str = Field(description="The answer, with [n] citation markers after each factual sentence.")
     insufficient_evidence: bool = Field(description="True when the evidence does not fully answer the question.")
     missing_information: str | None = Field(
         default=None, description="What the evidence lacks, when insufficient_evidence is true."
     )
+
+
+class ReformulatedQuery(BaseModel):
+    query: str = Field(description="A concise search query targeting the missing scientific evidence.")
 
 
 @dataclass
@@ -74,3 +91,18 @@ class AnswerGenerator:
         if not evidence:
             return NO_EVIDENCE_ANSWER
         return self.llm.structured(SYSTEM_PROMPT, build_prompt(question, evidence), GeneratedAnswer)
+
+    def reformulate_query(self, question: str, missing_information: str | None) -> str:
+        prompt = f"Original question: {question}\nMissing information: {missing_information or 'key details'}"
+        return self.llm.structured(REFORMULATE_PROMPT, prompt, ReformulatedQuery).query.strip()
+
+    def revise(self, question: str, evidence: list[EvidenceItem], draft: str, critique: str) -> GeneratedAnswer:
+        if not evidence:
+            return NO_EVIDENCE_ANSWER
+        prompt = (
+            f"Evidence excerpts:\n\n{format_evidence(evidence)}\n\n"
+            f"Question: {question}\n\n"
+            f"Draft answer:\n{draft}\n\n"
+            f"Evaluator critique:\n{critique}"
+        )
+        return self.llm.structured(REVISE_PROMPT, prompt, GeneratedAnswer)

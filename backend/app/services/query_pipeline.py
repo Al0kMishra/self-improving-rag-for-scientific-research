@@ -9,7 +9,7 @@ from app.models import Citation, QueryRecord, RetrievedChunk
 from app.services.adaptation import WeightAdapter
 from app.services.citations import map_citations
 from app.services.evaluation import SelfEvaluator
-from app.services.generation import AnswerGenerator, EvidenceItem
+from app.services.generation import AnswerGenerator, EvidenceItem, GeneratedAnswer
 from app.services.retrieval_pipeline import RetrievalOutcome, RetrievalPipeline
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,10 @@ class QueryPipeline:
         self.evaluator = evaluator
         self.adapter = adapter
 
-    def _store_retrieval(self, record: QueryRecord, outcome: RetrievalOutcome) -> None:
+    def _store_retrieval(self, session: Session, record: QueryRecord, outcome: RetrievalOutcome) -> None:
+        if record.retrieved:
+            record.retrieved.clear()
+            session.flush()
         record.keywords = outcome.arxiv.query.keywords
         record.search_query = outcome.arxiv.search_query
         record.embedding = outcome.query_vector
@@ -70,10 +73,9 @@ class QueryPipeline:
             for rank, item in enumerate(outcome.selected, start=1)
         ]
 
-    def _generate(self, record: QueryRecord, evidence: list[EvidenceItem]) -> None:
-        started = time.perf_counter()
-        generated = self.generator.generate(record.text, evidence)
-        record.generation_ms = (time.perf_counter() - started) * 1000
+    def _apply_generated(
+        self, record: QueryRecord, generated: GeneratedAnswer, evidence: list[EvidenceItem]
+    ) -> None:
         mapped = map_citations(generated.answer, len(evidence))
         record.answer = mapped.answer
         record.insufficient_evidence = generated.insufficient_evidence
@@ -92,6 +94,90 @@ class QueryPipeline:
             )
             for link in mapped.links
         ]
+
+    def _generate(self, record: QueryRecord, evidence: list[EvidenceItem]) -> None:
+        started = time.perf_counter()
+        generated = self.generator.generate(record.text, evidence)
+        record.generation_ms = (time.perf_counter() - started) * 1000
+        self._apply_generated(record, generated, evidence)
+
+    def _critique_text(self, record: QueryRecord) -> str:
+        parts = []
+        if record.evaluation is not None:
+            for key in ("groundedness", "citation_accuracy", "answer_relevance", "evidence_coverage"):
+                value = record.evaluation.reasoning.get(key)
+                if value:
+                    parts.append(f"{key}: {value}")
+        unsupported = [
+            f"claim {c.claim_index + 1} [{c.marker}]: {c.verdict_reason}"
+            for c in record.citations
+            if c.support is not None and c.support < 1.0 and c.verdict_reason
+        ]
+        if unsupported:
+            parts.append("unsupported citations: " + "; ".join(unsupported))
+        if record.uncited_claims:
+            parts.append(f"{record.uncited_claims} factual claims lacked citations")
+        if record.invalid_citations:
+            parts.append(f"invalid citation numbers used: {record.invalid_citations}")
+        return "\n".join(parts)
+
+    def _self_refine(
+        self,
+        session: Session,
+        record: QueryRecord,
+        outcome: RetrievalOutcome,
+        evidence: list[EvidenceItem],
+        max_results: int | None,
+        recency_days: int | None,
+        experiment_run: str | None,
+    ) -> None:
+        if record.mode != "proposed" or self.settings.self_refine_max_retries <= 0:
+            return
+        for _ in range(self.settings.self_refine_max_retries):
+            low_coverage = (
+                record.evaluation is not None
+                and record.evaluation.evidence_coverage < self.settings.self_refine_min_coverage
+            )
+            if record.insufficient_evidence or low_coverage:
+                gap_hint = record.missing_information or (
+                    record.evaluation.reasoning.get("evidence_coverage") if record.evaluation else None
+                )
+                reformulated = self.generator.reformulate_query(record.text, gap_hint)
+                if reformulated and reformulated.lower() != record.text.lower():
+                    record.reformulated_text = reformulated
+                    secondary = self.retrieval.run(
+                        session,
+                        reformulated,
+                        record.mode,
+                        max_results,
+                        recency_days,
+                        exclude_query_id=record.id,
+                        experiment_run=experiment_run,
+                    )
+                    outcome = self.retrieval.merge(outcome, secondary)
+                    self._store_retrieval(session, record, outcome)
+                    evidence = build_evidence(outcome)
+                    self._generate(record, evidence)
+                    if self.evaluator is not None:
+                        self.evaluator(session, record, evidence)
+                    continue
+
+            low_grounding = (
+                record.evaluation is not None
+                and record.evaluation.groundedness < self.settings.self_refine_min_groundedness
+            )
+            if low_grounding or record.uncited_claims > 0 or bool(record.invalid_citations):
+                critique = self._critique_text(record)
+                if not critique:
+                    break
+                started = time.perf_counter()
+                revised = self.generator.revise(record.text, evidence, record.answer or "", critique)
+                record.generation_ms = (record.generation_ms or 0.0) + (time.perf_counter() - started) * 1000
+                self._apply_generated(record, revised, evidence)
+                if self.evaluator is not None:
+                    self.evaluator(session, record, evidence)
+                continue
+            break
 
     def run(
         self,
@@ -124,7 +210,7 @@ class QueryPipeline:
                 session, record.text, mode, max_results, recency_days,
                 exclude_query_id=record.id, experiment_run=experiment_run,
             )
-            self._store_retrieval(record, outcome)
+            self._store_retrieval(session, record, outcome)
             evidence = build_evidence(outcome)
             self._generate(record, evidence)
             record.status = "completed"
@@ -132,6 +218,10 @@ class QueryPipeline:
             session.commit()
             if self.evaluator is not None:
                 self.evaluator(session, record, evidence)
+            try:
+                self._self_refine(session, record, outcome, evidence, max_results, recency_days, experiment_run)
+            except Exception as exc:
+                logger.warning("self-refinement skipped for query %s: %s", record.id, exc)
             if learn and self.adapter is not None:
                 self.adapter.update(session, record, "evaluation")
             record.total_ms = (time.perf_counter() - started) * 1000

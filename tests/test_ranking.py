@@ -8,6 +8,8 @@ from app.services.paper_retrieval import PaperRetriever
 from app.services.ranking import (
     Candidate,
     ScoredChunk,
+    adapt_weights_for_query,
+    calibrated_semantic,
     min_max,
     recency_score,
     score_candidates,
@@ -153,3 +155,33 @@ def test_retrieve_endpoint(client, corpus):
         0.7 * first["semantic_score"] + 0.15 * first["recency_score"] + 0.15 * first["feedback_score"]
     )
     assert client.post("/api/retrieve", json={"query": "the a of"}).status_code == 422
+
+
+def test_calibrated_semantic_preserves_similarity_strength():
+    scores = calibrated_semantic([0.82, 0.80, 0.78], floor=0.2)
+    assert scores[0] > scores[1] > scores[2]
+    assert scores[2] > 0.35
+
+
+def test_adapt_weights_for_temporal_vs_foundational_queries():
+    base = RankingWeights(0.70, 0.15, 0.15)
+    temporal = adapt_weights_for_query(base, "What are the latest advances in speculative decoding?", 0.45, 0.90)
+    foundational = adapt_weights_for_query(base, "How does speculative decoding work?", 0.45, 0.90)
+    assert temporal.beta > base.beta and temporal.alpha < base.alpha and temporal.alpha >= 0.45
+    assert foundational == base
+
+
+def test_paper_feedback_generalizes_to_unseen_chunks(db):
+    make_paper(db, "2501.00001", ("judged good chunk", "unseen sibling chunk"))
+    make_paper(db, "2501.00002", ("unrelated paper chunk",))
+    store_query(db, [1.0, 0.0], "2501.00001#0", relevance=1.0)
+    scores = feedback_scores(
+        db,
+        ["2501.00001#1", "2501.00002#0"],
+        [1.0, 0.0],
+        prior_strength=2.0,
+        similarity_threshold=0.3,
+        paper_feedback_weight=0.25,
+    )
+    assert scores["2501.00001#1"] > 0.5
+    assert scores["2501.00002#0"] == 0.5

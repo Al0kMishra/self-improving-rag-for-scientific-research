@@ -204,15 +204,26 @@ class SelfEvaluator:
             key = (claim_index.get(citation.claim_index, -1), citation.marker)
             if key in scores.citation_support and number_to_chunk.get(citation.marker) == citation.chunk_id:
                 citation.support, citation.verdict_reason = scores.citation_support[key]
-        record.evaluation = Evaluation(
-            retrieval_precision=scores.retrieval_precision,
-            retrieval_relevance=scores.retrieval_relevance,
-            groundedness=scores.groundedness,
-            citation_accuracy=scores.citation_accuracy,
-            answer_relevance=scores.answer_relevance,
-            evidence_coverage=scores.evidence_coverage,
-            overall=scores.overall,
-            reasoning=scores.reasoning,
-            evaluator_model=self.llm.model,
-        )
+        if record.evaluation is None:
+            record.evaluation = Evaluation(
+                retrieval_precision=scores.retrieval_precision,
+                retrieval_relevance=scores.retrieval_relevance,
+                groundedness=scores.groundedness,
+                citation_accuracy=scores.citation_accuracy,
+                answer_relevance=scores.answer_relevance,
+                evidence_coverage=scores.evidence_coverage,
+                overall=scores.overall,
+                reasoning=scores.reasoning,
+                evaluator_model=self.llm.model,
+            )
+        else:
+            record.evaluation.retrieval_precision = scores.retrieval_precision
+            record.evaluation.retrieval_relevance = scores.retrieval_relevance
+            record.evaluation.groundedness = scores.groundedness
+            record.evaluation.citation_accuracy = scores.citation_accuracy
+            record.evaluation.answer_relevance = scores.answer_relevance
+            record.evaluation.evidence_coverage = scores.evidence_coverage
+            record.evaluation.overall = scores.overall
+            record.evaluation.reasoning = scores.reasoning
+            record.evaluation.evaluator_model = self.llm.model
         record.evaluation_ms = (time.perf_counter() - started) * 1000

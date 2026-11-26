@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Citation, Feedback, QueryRecord, RetrievedChunk
+from app.models import Chunk, Citation, Feedback, QueryRecord, RetrievedChunk
 
 EXPLICIT_CHUNK_WEIGHT = 1.0
 EXPLICIT_ANSWER_WEIGHT = 0.5
@@ -89,6 +89,36 @@ def collect_signals(
     return signals
 
 
+def collect_paper_signals(
+    session: Session,
+    chunk_ids: list[str],
+    allowed: set[int],
+    paper_weight: float,
+) -> list[Signal]:
+    if not chunk_ids or paper_weight <= 0 or not allowed:
+        return []
+    chunk_papers = dict(session.execute(select(Chunk.id, Chunk.paper_id).where(Chunk.id.in_(chunk_ids))).tuples().all())
+    paper_ids = set(chunk_papers.values())
+    if not paper_ids:
+        return []
+    paper_to_chunks: dict[str, list[str]] = defaultdict(list)
+    for cid, pid in chunk_papers.items():
+        paper_to_chunks[pid].append(cid)
+    excluded = set(chunk_ids)
+    judged = session.execute(
+        select(RetrievedChunk.query_id, Chunk.paper_id, RetrievedChunk.chunk_id, RetrievedChunk.judged_relevance)
+        .join(Chunk, Chunk.id == RetrievedChunk.chunk_id)
+        .where(Chunk.paper_id.in_(paper_ids), RetrievedChunk.judged_relevance.is_not(None))
+    )
+    signals: list[Signal] = []
+    for query_id, paper_id, source_chunk_id, relevance in judged:
+        if query_id not in allowed or source_chunk_id in excluded:
+            continue
+        for target_chunk_id in paper_to_chunks[paper_id]:
+            signals.append(Signal(target_chunk_id, query_id, relevance, JUDGED_RELEVANCE_WEIGHT * paper_weight))
+    return signals
+
+
 def feedback_scores(
     session: Session,
     chunk_ids: list[str],
@@ -97,8 +127,12 @@ def feedback_scores(
     similarity_threshold: float,
     exclude_query_id: int | None = None,
     experiment_run: str | None = None,
+    paper_feedback_weight: float = 0.0,
 ) -> dict[str, float]:
     signals = collect_signals(session, chunk_ids, exclude_query_id, experiment_run)
+    if paper_feedback_weight > 0:
+        allowed = learning_queries(session, experiment_run) - {exclude_query_id}
+        signals.extend(collect_paper_signals(session, chunk_ids, allowed, paper_feedback_weight))
     query_ids = {s.query_id for s in signals}
     rows = session.execute(select(QueryRecord.id, QueryRecord.embedding).where(QueryRecord.id.in_(query_ids)))
     embeddings = dict(rows.tuples().all())

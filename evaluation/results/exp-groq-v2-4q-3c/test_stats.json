@@ -1,0 +1,86 @@
+{
+  "retrieval_precision": {
+    "baseline": 0.625,
+    "proposed": 0.875,
+    "difference": 0.25,
+    "ci95": [
+      0.25,
+      0.25
+    ],
+    "wins": 1,
+    "losses": 0,
+    "pairs": 1
+  },
+  "retrieval_relevance": {
+    "baseline": 0.8125,
+    "proposed": 0.9375,
+    "difference": 0.125,
+    "ci95": [
+      0.125,
+      0.125
+    ],
+    "wins": 1,
+    "losses": 0,
+    "pairs": 1
+  },
+  "groundedness": {
+    "baseline": 0.875,
+    "proposed": 1.0,
+    "difference": 0.125,
+    "ci95": [
+      0.125,
+      0.125
+    ],
+    "wins": 1,
+    "losses": 0,
+    "pairs": 1
+  },
+  "citation_accuracy": {
+    "baseline": 1.0,
+    "proposed": 1.0,
+    "difference": 0.0,
+    "ci95": [
+      0.0,
+      0.0
+    ],
+    "wins": 0,
+    "losses": 0,
+    "pairs": 1
+  },
+  "answer_relevance": {
+    "baseline": 1.0,
+    "proposed": 1.0,
+    "difference": 0.0,
+    "ci95": [
+      0.0,
+      0.0
+    ],
+    "wins": 0,
+    "losses": 0,
+    "pairs": 1
+  },
+  "evidence_coverage": {
+    "baseline": 1.0,
+    "proposed": 1.0,
+    "difference": 0.0,
+    "ci95": [
+      0.0,
+      0.0
+    ],
+    "wins": 0,
+    "losses": 0,
+    "pairs": 1
+  },
+  "overall": {
+    "baseline": 0.8854166666666666,
+    "proposed": 0.96875,
+    "difference": 0.08333333333333337,
+    "ci95": [
+      0.08333333333333337,
+      0.08333333333333337
+    ],
+    "wins": 1,
+    "losses": 0,
+    "pairs": 1
+  }
+}

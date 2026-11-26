@@ -1,10 +1,15 @@
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime
 
 from app.services.weights import RankingWeights
 
 BASELINE_WEIGHTS = RankingWeights(alpha=1.0, beta=0.0, gamma=0.0)
+RECENCY_INTENT_PATTERN = re.compile(
+    r"\b(recent|recently|latest|newest|new|advances|current|currently|sota|state[- ]of[- ]the[- ]art|emerging|trend|trends|modern|202[4-9])\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -40,14 +45,38 @@ def min_max(values: list[float]) -> list[float]:
     return [(value - low) / (high - low) for value in values]
 
 
+def calibrated_semantic(values: list[float], floor: float | None = None) -> list[float]:
+    normalized = min_max(values)
+    if floor is None or not values:
+        return normalized
+    span = 1.0 - floor
+    rescaled = [min(max((v - floor) / span, 0.0), 1.0) for v in values]
+    return [0.5 * norm + 0.5 * raw for norm, raw in zip(normalized, rescaled)]
+
+
+def adapt_weights_for_query(
+    weights: RankingWeights,
+    query_text: str,
+    alpha_min: float,
+    weight_max: float,
+) -> RankingWeights:
+    if not RECENCY_INTENT_PATTERN.search(query_text):
+        return weights
+    delta = min(0.10, max(0.0, weights.alpha - alpha_min), max(0.0, weight_max - weights.beta))
+    if delta <= 1e-9:
+        return weights
+    return RankingWeights(alpha=weights.alpha - delta, beta=weights.beta + delta, gamma=weights.gamma)
+
+
 def score_candidates(
     candidates: list[Candidate],
     weights: RankingWeights,
     feedback: dict[str, float],
     now: datetime,
     half_life_days: float,
+    semantic_calibration_floor: float | None = None,
 ) -> list[ScoredChunk]:
-    semantic = min_max([c.similarity for c in candidates])
+    semantic = calibrated_semantic([c.similarity for c in candidates], semantic_calibration_floor)
     scored = []
     for candidate, semantic_score in zip(candidates, semantic):
         recency = recency_score(candidate.published_at, now, half_life_days)

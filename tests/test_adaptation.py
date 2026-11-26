@@ -1,7 +1,7 @@
 import pytest
 
 from app.models import WeightSnapshot
-from app.services.adaptation import LabelledChunk, compute_update, project_to_bounds, slope
+from app.services.adaptation import LabelledChunk, compute_update, pairwise_margin, project_to_bounds, slope
 from app.services.weights import RankingWeights, current_weights
 from tests.factories import make_paper, make_query, uniform_scores
 
@@ -111,3 +111,15 @@ def test_feedback_triggers_update(client, db):
     history = client.get("/api/improvement/history").json()
     assert history["snapshots"][-1]["trigger"] == "feedback"
     assert history["current"]["beta"] > 0.15
+
+
+def test_alpha_min_and_prior_prevent_semantic_collapse():
+    weights = W
+    feedback_biased = chunks([(0.2, 0.2, 0.95, 1), (0.2, 0.2, 0.9, 1), (0.9, 0.5, 0.1, 0), (0.8, 0.5, 0.1, 0)])
+    assert pairwise_margin([c.feedback for c in feedback_biased], [c.relevance for c in feedback_biased]) > 0.5
+    for _ in range(100):
+        weights = compute_update(
+            weights, feedback_biased, 0.1, 0.05, 0.9, 3, alpha_min=0.45, prior=W, prior_strength=0.25
+        ).after
+    assert weights.alpha >= 0.45 - 1e-6
+    assert weights.alpha + weights.beta + weights.gamma == pytest.approx(1.0)
