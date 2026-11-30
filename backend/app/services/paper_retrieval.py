@@ -39,7 +39,6 @@ def upsert_paper(session: Session, data: ArxivPaper) -> Paper:
         paper.text_status = "pending"
         paper.pdf_error = None
         paper.indexed_model = None
-        paper.chunks.clear()
     for name in (
         "version", "title", "authors", "abstract", "categories", "primary_category",
         "published_at", "updated_at", "abs_url", "pdf_url",
@@ -84,7 +83,8 @@ class PaperRetriever:
 
         cached = self._cached(session, key)
         if cached is not None:
-            return RetrievalResult(query, strict, cached, from_cache=True, api_calls=0)
+            entry = session.get(ArxivSearchCache, key)
+            return RetrievalResult(query, entry.search_query or strict, cached, from_cache=True, api_calls=0)
 
         search_query = strict
         result = self.client.search(search_query, max_results)

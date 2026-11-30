@@ -173,7 +173,7 @@ Use **Inspect retrieval only** to see the ranking without calling the LLM, and s
 
 ### Step 6: give feedback and watch the system learn
 
-Press 👍 or 👎 on the answer, or on a single evidence chunk. Then open **Improvement history**: every self-evaluation and every 👍/👎 adds a row showing how α, β and γ moved and why (the slopes). Ask related questions again and the ranking will reflect what it learned.
+Press 👍 or 👎 on the answer, or on a single evidence chunk. Then open **Improvement history**: every self-evaluation and every 👍/👎 on an evidence chunk adds a row showing how α, β and γ moved and why (the slopes). Once enough labels exist, the **Learned ranker** panel shows each trained model, whether it was promoted, and lets you roll back. Ask related questions again and the ranking will reflect what it learned.
 
 ### Step 7: run the Baseline vs Self-Improving experiment
 
@@ -260,12 +260,14 @@ User query
   → Extraction + chunking     PyMuPDF, section detection, paragraph-aware chunks with overlap
   → Embeddings                sentence-transformers, stored in ChromaDB
   → Vector search             cosine similarity over this query's candidate papers
-  → Hybrid ranking            α·semantic + β·recency + γ·feedback
+  → Hybrid ranking            learned ranker if promoted, else α·semantic + β·recency + γ·feedback
+  → Exploration               a few lower-ranked chunks sampled for the judge to label
   → Grounded generation       LLM answers only from numbered evidence, [n] citations
   → Citation mapping          every [n] mapped to a chunk; invalid markers removed and counted
   → Self-evaluation           LLM judge rates chunks, citations, coverage, relevance
   → Feedback storage          SQLite: query, chunks, scores, answer, evaluation, 👍/👎
   → Adaptive update           α, β, γ move toward what separated relevant evidence
+  → Ranker training           retrain, cross-validate, promote only if significantly better
   → Better retrieval next time
 ```
 
@@ -342,7 +344,7 @@ The judge's per-chunk relevance and per-citation verdicts are saved on `retrieve
 
 ## The self-improvement mechanism
 
-There are two learning loops, both driven only by stored evaluations and feedback.
+There are three learning loops, all driven only by stored evaluations and feedback. Loops 1 and 2 adapt immediately; loop 3 is a trained ranking model that replaces the α·β·γ formula once it has proven, on held-out questions, that it ranks better.
 
 **Loop 1: chunk memory (the γ term).** Each past signal about a chunk becomes evidence for its feedback score on future questions:
 
@@ -359,7 +361,9 @@ Each signal is further weighted by how similar its original question is to the c
 feedback(chunk) = (prior · 0.5 + Σ wᵢ · valueᵢ) / (prior + Σ wᵢ)
 ```
 
-**Loop 2: weight adaptation (α, β, γ).** After each evaluated proposed-mode answer (and after each 👍/👎), `adaptation.py` asks which ranking component actually separated the relevant chunks from the irrelevant ones in that answer's top-k. For each component it computes the regression slope of the component score on the relevance label:
+Signals also fade with age (`0.5 ^ (age_days / FEEDBACK_HALF_LIFE_DAYS)`), and inside an experiment run, signals from a near-identical earlier question (cosine ≥ `EXPERIMENT_DUPLICATE_SIMILARITY`) are ignored. Without that guard, repeating a training question would hand the system the judge's previous label for every chunk, and the feedback term would look predictive only because it memorised the judge.
+
+**Loop 2: weight adaptation (α, β, γ).** After each evaluated proposed-mode answer (and after each 👍/👎 on an evidence chunk), `adaptation.py` asks which ranking component actually separated the relevant chunks from the irrelevant ones in that answer's top-k. For each component it computes the regression slope of the component score on the relevance label:
 
 ```
 slope_c = cov(c, relevance) / var(relevance)
@@ -373,19 +377,35 @@ w ← (1 − η) · w + η · w*,   then projected so that Σw = 1 and every w �
 
 `η` is `WEIGHT_LEARNING_RATE`, so no single answer can move a weight by more than η. No update happens if fewer than `ADAPTATION_MIN_LABELS` chunks are labelled, all labels are equal, or no component has a positive slope. Every update writes a row to `weight_snapshots` with the weights before and after, the slopes, the target, the learning rate and the triggering query, so the whole trajectory is auditable at `GET /api/improvement/history`.
 
-Learning is **scoped**: weights and signals belong to either the live system or one experiment run (`experiment_run`), and only proposed-mode queries teach the system. An experiment therefore always starts from the initial weights and learns only from its own history.
+A 👍/👎 on the whole answer does not move the weights, because a bad answer may be the generator's fault rather than retrieval's; it still feeds loop 1. Repeated clicks are deduplicated (one rating per query and chunk, the latest wins).
+
+**Loop 3: learned ranker.** `ranker.py` trains a ranking model on everything the system has been told, and serves it only after it has shown it ranks better. It is built like a production learning-to-rank pipeline:
+
+1. **Feature logging.** Every candidate chunk is scored with 15 features (`features.py`) and the features are stored with each retrieved chunk: semantic score, raw similarity, recency, feedback memory, keyword overlap with the chunk and with the paper title, recency × "the question asks for recent work", abstract vs full text, section type (results, method, related work, introduction, conclusion, other) and length. Training therefore uses exactly what the ranker saw at query time.
+2. **Exploration.** A ranker that only gets labels for its own top-k cannot learn what it is missing. For every learning query, `EXPLORATION_PER_QUERY` chunks are sampled at random from the candidates ranked below the top-k. They are never shown to the generator or the user; the judge rates them in the same call, and their scores are kept out of every reported metric. Each stores its sampling propensity, and training weights it by inverse propensity (capped at `RANKER_MAX_IPS_WEIGHT`), which corrects the bias toward the system's own past choices.
+3. **Labels.** The judge's relevance rating (1 / 0.5 / 0) is the default label; a 👍/👎 on that chunk overrides it with weight `RANKER_FEEDBACK_WEIGHT`.
+4. **Model.** L2-regularised logistic regression on standardised features, fitted by Newton's method in numpy. The coefficients are stored and shown, so the model stays interpretable (for example, a negative weight on `section_related` means related-work passages are pushed down).
+5. **Validation.** Grouped k-fold cross-validation (`RANKER_CV_FOLDS`) where all copies of the same question stay in the same fold, so the model is always scored on questions it never trained on. Each held-out question is ranked by the candidate model and by the currently serving ranker (the previous model, or the α·β·γ heuristic), and nDCG@k is compared question by question.
+6. **Gated promotion.** A candidate goes live only if its mean nDCG gain is at least `RANKER_PROMOTION_MARGIN` **and** the bootstrap lower bound of the per-question gain at `RANKER_PROMOTION_CONFIDENCE` is above zero. On 60 synthetic datasets of pure noise this gate promoted 4 models (≈7%, close to the nominal 5%), whereas a margin-only rule promoted about 40%.
+7. **Registry and rollback.** Every trained model, promoted or rejected, is a row in `ranker_models` with its coefficients, normalisation, training size and metrics. `POST /api/ranker/models/{id}/activate` rolls back to any model and `POST /api/ranker/deactivate` returns to the heuristic. Each query records which model ranked it (`ranker_model_id`).
+8. **Retraining.** Training runs automatically after a learning query or chunk feedback once `RANKER_MIN_EXAMPLES` labels from `RANKER_MIN_QUERIES` distinct questions exist, and again every `RANKER_RETRAIN_EVERY` new labels. `POST /api/ranker/train` trains on demand.
+
+While a model is active, the proposed mode ranks by its predicted relevance; the α·β·γ components are still computed, stored and used as features.
+
+Learning is **scoped**: weights, signals and ranker models belong to either the live system or one experiment run (`experiment_run`), and only proposed-mode queries teach the system. An experiment therefore always starts from the initial weights with no model and learns only from its own history.
 
 ## Baseline vs proposed
 
 | | Baseline | Proposed (self-improving) |
 |---|---|---|
 | arXiv retrieval, PDFs, chunks, embeddings | same | same |
-| ranking | semantic only (α = 1, β = γ = 0) | α·semantic + β·recency + γ·feedback |
+| ranking | semantic only (α = 1, β = γ = 0) | learned ranker when one is promoted, otherwise α·semantic + β·recency + γ·feedback |
 | generation and citation mapping | same | same |
-| self-evaluation | yes, to measure it | yes |
+| self-refinement (query reformulation, answer revision) | no | yes |
+| self-evaluation | yes, to measure it | yes, plus exploration labels |
 | learns from evaluation and feedback | no | yes |
 
-Both modes share the arXiv cache, so in an experiment they see the same candidate papers and only the ranking differs.
+Both modes share the arXiv cache, so in an experiment they see the same candidate papers. Ranking is not the only difference: self-refinement also runs only in proposed mode. To measure the ranker alone, set `SELF_REFINE_MAX_RETRIES=0` for the run.
 
 ## Experiments
 
@@ -423,7 +443,7 @@ Results from the experiments that have been run, generated by `evaluation/plot_r
 ![Ranking weights over the run](evaluation/results/exp-qwen7b-24q-3c/weights.png)
 ![Held-out paraphrases](evaluation/results/exp-qwen7b-24q-3c/test_comparison.png)
 
-A 7B model is a noisy judge, so treat this run as a working demonstration of the pipeline; a run with a stronger, separate judge (Quick start, Setup 2) gives more reliable numbers.
+In that run the self-improving mode did **not** beat the baseline on the held-out paraphrases (overall −0.026, 95% CI [−0.075, +0.026], 3 wins and 7 losses). It was produced by an earlier version of the learning code, before the duplicate-question guard, exploration and the learned ranker, in which repeated training questions let the feedback term memorise the judge. A 7B model is also a noisy judge. Re-run with the current code and a stronger, separate judge (Quick start, Setup 2) before drawing conclusions.
 
 ## API
 
@@ -433,12 +453,15 @@ Interactive docs at http://localhost:8000/docs.
 |---|---|---|
 | POST | `/api/query` | run the full pipeline (`mode`: `baseline`/`proposed`, `learn`, `experiment_run`, `cycle`) |
 | GET | `/api/query`, `/api/query/{id}` | recent queries, or one with evidence, citations, evaluation, feedback |
-| POST | `/api/feedback` | 👍/👎 on an answer or one evidence chunk; triggers a weight update |
+| POST | `/api/feedback` | 👍/👎 on an answer or one evidence chunk (chunk ratings update the weights and can trigger retraining) |
 | POST | `/api/retrieve` | ranking only, with the score breakdown, no LLM |
 | GET | `/api/papers/{id}` | paper metadata and chunks (`?include_chunks=true`); `POST .../process` re-extracts |
 | GET | `/api/arxiv/search` | live arXiv search with caching |
 | GET | `/api/metrics` | mean scores, latency and feedback per mode (`?experiment_run=`) |
 | GET | `/api/improvement/history` | current weights and every weight update with its reasoning |
+| GET | `/api/ranker` | serving ranker, labels collected and the model registry (`?experiment_run=`) |
+| POST | `/api/ranker/train` | train and validate a model now; promoted only if it passes the gate |
+| POST | `/api/ranker/models/{id}/activate`, `/api/ranker/deactivate` | roll back to a model, or back to the heuristic |
 | GET | `/api/experiments`, `/api/experiments/{run}/cycles` | experiment runs and per-cycle comparison |
 | GET | `/api/system/status` | storage, database, vector store, embedding model, LLM, counts |
 
@@ -449,7 +472,8 @@ backend/app/
   api/        one router per resource
   core/       settings (validated), SQLite engine, logging
   models/     SQLAlchemy tables: papers, chunks, queries, retrieved_chunks, citations,
-              evaluations, feedback, weight_snapshots, arxiv_search_cache, experiment_runs
+              evaluations, feedback, weight_snapshots, ranker_models, arxiv_search_cache,
+              experiment_runs
   schemas/    Pydantic request/response models
   services/   one file per pipeline stage (see above); container.py wires them together
   main.py     app factory
@@ -466,15 +490,18 @@ Every setting is an environment variable (see `.env.example`), validated at star
 
 - **Retrieval:** `ARXIV_MAX_RESULTS`, `ARXIV_RECENCY_DAYS`, `PDF_MAX_PAPERS_PER_QUERY`, `RETRIEVAL_CANDIDATE_POOL`, `RETRIEVAL_TOP_K`, `MAX_CHUNKS_PER_PAPER`.
 - **Ranking:** `ALPHA_INIT`, `BETA_INIT`, `GAMMA_INIT` (must sum to 1), `WEIGHT_MIN`, `WEIGHT_MAX`, `RECENCY_HALF_LIFE_DAYS`.
-- **Learning:** `WEIGHT_LEARNING_RATE`, `ADAPTATION_MIN_LABELS`, `FEEDBACK_PRIOR_STRENGTH`, `FEEDBACK_SIMILARITY_THRESHOLD`.
-- **LLM:** `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_EFFORT`, `LLM_FALLBACKS`, `EVALUATOR_MODEL`.
+- **Learning:** `WEIGHT_LEARNING_RATE`, `ADAPTATION_MIN_LABELS`, `FEEDBACK_PRIOR_STRENGTH`, `FEEDBACK_SIMILARITY_THRESHOLD`, `FEEDBACK_HALF_LIFE_DAYS`, `EXPERIMENT_DUPLICATE_SIMILARITY`.
+- **Learned ranker:** `RANKER_ENABLED`, `EXPLORATION_PER_QUERY`, `RANKER_MIN_EXAMPLES`, `RANKER_MIN_QUERIES`, `RANKER_RETRAIN_EVERY`, `RANKER_CV_FOLDS`, `RANKER_L2`, `RANKER_PROMOTION_MARGIN`, `RANKER_PROMOTION_CONFIDENCE`, `RANKER_MAX_IPS_WEIGHT`, `RANKER_FEEDBACK_WEIGHT`.
+- **LLM:** `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_EFFORT`, `LLM_FALLBACKS`, `LLM_MAX_ATTEMPTS`, `LLM_BACKOFF_SECONDS`, `EVALUATOR_MODEL`.
+
+New columns are added to an existing `data/rag.db` automatically at startup, so upgrading does not require a reset.
 
 API keys are only read from the environment and are never returned by any endpoint.
 
 ## Testing and conventions
 
 ```bash
-.venv/bin/pytest                 # 200+ tests, no network or LLM needed
+.venv/bin/pytest                 # 280 tests, no network or LLM needed
 (cd frontend && npm run build)
 ```
 
@@ -483,7 +510,9 @@ Commits follow Conventional Commits, enforced by `.githooks/commit-msg`, and sou
 ## Limitations
 
 - The judge is an LLM, and by default the same model as the generator, so self-evaluation can share the generator's blind spots. Use a separate judge (Quick start, Setup 2) and read the stored reasoning rather than the numbers alone.
-- Weight adaptation learns from the top-k only (chunks the system already chose), so it refines the ranking rather than discovering evidence it never retrieved.
+- The learned ranker and the weights are trained on the judge's labels, so they learn what the judge considers relevant. Use a different judge for the experiment's evaluation than for learning, or check against a small set of human labels, before claiming real-world gains.
+- Exploration reaches only candidates in the vector-search pool; evidence that arXiv search or the embedding model never surfaces still cannot be learned.
+- Every retraining is another statistical test, so over many retrainings an occasional model can pass the gate by chance; the registry and rollback exist for that case.
 - The training cycles repeat the same questions; the held-out paraphrase test is what shows transfer.
 - arXiv keyword search is the recall ceiling: a paper the API does not return cannot be ranked.
 - Section detection is heuristic and some PDFs (two-column layouts, scanned papers) fall back to coarser sections or the abstract.

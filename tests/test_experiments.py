@@ -116,6 +116,7 @@ def test_plotter_builds_report_from_exported_files(client, experiment, settings,
 
 def test_bootstrap_ci_brackets_the_mean():
     plotter = load_plotter()
-    low, high = plotter.bootstrap_ci([0.1, 0.2, 0.3, 0.4])
-    assert low <= 0.25 <= high
+    low, high = plotter.bootstrap_ci([0.1, 0.2, 0.3, 0.4, 0.5])
+    assert low <= 0.3 <= high
     assert plotter.bootstrap_ci([]) is None
+    assert plotter.bootstrap_ci([0.1, 0.2, 0.3, 0.4]) is None

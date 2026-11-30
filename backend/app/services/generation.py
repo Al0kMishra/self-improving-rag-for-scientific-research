@@ -35,7 +35,9 @@ Rules:
 
 class GeneratedAnswer(BaseModel):
     answer: str = Field(description="The answer, with [n] citation markers after each factual sentence.")
-    insufficient_evidence: bool = Field(description="True when the evidence does not fully answer the question.")
+    insufficient_evidence: bool = Field(
+        default=False, description="True when the evidence does not fully answer the question."
+    )
     missing_information: str | None = Field(
         default=None, description="What the evidence lacks, when insufficient_evidence is true."
     )

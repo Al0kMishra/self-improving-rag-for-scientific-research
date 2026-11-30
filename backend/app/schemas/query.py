@@ -22,6 +22,7 @@ class RetrievedChunkOut(BaseModel):
     similarity: float
     judged_relevance: float | None
     cited: bool
+    features: dict[str, float] | None = None
 
 
 class CitationOut(BaseModel):
@@ -74,12 +75,14 @@ class QueryDetail(BaseModel):
     llm_model: str | None
     error: str | None
     weights: Weights
+    ranker_model_id: int | None = None
     latency: Latency
     experiment_run: str | None
     cycle: int | None
     phase: str | None
     created_at: datetime
     retrieved: list[RetrievedChunkOut]
+    explored: int = 0
     citations: list[CitationOut]
     evaluation: EvaluationOut | None
     feedback: list[FeedbackOut]

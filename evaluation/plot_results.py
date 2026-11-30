@@ -190,8 +190,11 @@ def paired_test_scores(rows):
     return {q: modes for q, modes in by_question.items() if {"baseline", "proposed"} <= set(modes)}
 
 
+MIN_PAIRS_FOR_CI = 5
+
+
 def bootstrap_ci(differences, samples=10000, seed=7):
-    if not differences:
+    if len(differences) < MIN_PAIRS_FOR_CI:
         return None
     rng = random.Random(seed)
     means = sorted(mean(rng.choices(differences, k=len(differences))) for _ in range(samples))
@@ -256,7 +259,7 @@ def write_report(summary, rows, stats, charts, folder: Path) -> Path:
         "",
         "## Configuration",
         "",
-        *[f"- **{key}:** {value}" for key, value in config.items()],
+        *[f"- **{key}:** {value}" for key, value in config.items() if not isinstance(value, dict)],
         "",
         "## Mean scores per cycle",
         "",
@@ -294,7 +297,7 @@ def write_report(summary, rows, stats, charts, folder: Path) -> Path:
                   "| metric | baseline | proposed | mean diff | 95% bootstrap CI | wins / losses |",
                   "|---|---|---|---|---|---|"]
         for key, s in stats.items():
-            ci = f"[{s['ci95'][0]:+.3f}, {s['ci95'][1]:+.3f}]" if s["ci95"] else "n/a"
+            ci = f"[{s['ci95'][0]:+.3f}, {s['ci95'][1]:+.3f}]" if s["ci95"] else f"n/a (n < {MIN_PAIRS_FOR_CI})"
             lines.append(f"| {key} | {s['baseline']:.3f} | {s['proposed']:.3f} | {s['difference']:+.3f} | {ci} | "
                          f"{s['wins']} / {s['losses']} of {s['pairs']} |")
     failed = [r for r in rows if r["status"] != "completed"]

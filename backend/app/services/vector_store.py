@@ -41,7 +41,7 @@ class VectorStore:
 
     def index_paper(self, paper: Paper) -> int:
         self.remove_paper(paper.id)
-        chunks = list(paper.chunks)
+        chunks = paper.active_chunks
         if not chunks:
             return 0
         vectors = self.embedder.embed([embedding_text(paper, chunk) for chunk in chunks])
@@ -62,6 +62,16 @@ class VectorStore:
             ],
         )
         return len(chunks)
+
+    def similarities(self, vector: list[float], chunk_ids: list[str]) -> dict[str, float]:
+        if not chunk_ids:
+            return {}
+        result = self.collection.get(ids=list(chunk_ids), include=["embeddings"])
+        scores = {}
+        for chunk_id, embedding in zip(result["ids"], result["embeddings"]):
+            dot = sum(float(a) * float(b) for a, b in zip(vector, embedding))
+            scores[chunk_id] = max(0.0, min(1.0, dot))
+        return scores
 
     def search(self, text: str, k: int, paper_ids: list[str] | None = None) -> list[VectorHit]:
         [vector] = self.embedder.embed([text])

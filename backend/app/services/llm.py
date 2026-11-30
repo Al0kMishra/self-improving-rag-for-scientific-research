@@ -15,6 +15,7 @@ T = TypeVar("T", bound=BaseModel)
 
 FALLBACK_MODELS = {"claude-opus-5", "claude-opus-5-5", "claude-fable-5-1"}
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+RETRY_STATUSES = {408, 409, 429, 500, 502, 503, 504, 529}
 
 
 class LLMError(RuntimeError):
@@ -85,18 +86,21 @@ class OpenAICompatibleLLM:
         self.http = http or httpx.Client(timeout=settings.llm_timeout_seconds, headers=headers)
         self.url = f"{endpoint.base_url.rstrip('/')}/chat/completions"
         self.json_mode = True
+        self.sleep = time.sleep
 
-    def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
-        header = response.headers.get("retry-after")
-        if header:
-            try:
-                return min(max(float(header), 1.0), 45.0)
-            except ValueError:
-                pass
-        match = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)s", response.text, re.IGNORECASE)
-        if match:
-            return min(max(float(match.group(1)) + 0.5, 1.0), 45.0)
-        return min(5.0 * (attempt + 1), 30.0)
+    def _retry_delay(self, response: httpx.Response | None, attempt: int) -> float:
+        base = self.settings.llm_backoff_seconds
+        if response is not None:
+            header = response.headers.get("retry-after")
+            if header:
+                try:
+                    return min(max(float(header), base), 60.0)
+                except ValueError:
+                    pass
+            match = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)s", response.text, re.IGNORECASE)
+            if match:
+                return min(float(match.group(1)) + 0.5, 60.0)
+        return min(base * 2 ** attempt, 60.0)
 
     def _complete(self, messages: list[dict]) -> str:
         payload = {
@@ -107,16 +111,22 @@ class OpenAICompatibleLLM:
         }
         if self.json_mode:
             payload["response_format"] = {"type": "json_object"}
+        attempts = self.settings.llm_max_attempts
         response = None
-        for attempt in range(5):
+        for attempt in range(attempts):
             try:
                 response = self.http.post(self.url, json=payload)
             except httpx.HTTPError as exc:
-                raise LLMError(f"cannot reach {self.url}: {exc}") from exc
-            if response.status_code in (429, 503) and attempt < 4:
+                if attempt == attempts - 1:
+                    raise LLMError(f"cannot reach {self.url}: {exc}") from exc
+                delay = self._retry_delay(None, attempt)
+                logger.info("LLM endpoint unreachable (%s), retrying in %.1fs", exc, delay)
+                self.sleep(delay)
+                continue
+            if response.status_code in RETRY_STATUSES and attempt < attempts - 1:
                 delay = self._retry_delay(response, attempt)
-                logger.info("LLM rate limited (%s), retrying in %.1fs", response.status_code, delay)
-                time.sleep(delay)
+                logger.info("LLM endpoint returned %s, retrying in %.1fs", response.status_code, delay)
+                self.sleep(delay)
                 continue
             break
         assert response is not None

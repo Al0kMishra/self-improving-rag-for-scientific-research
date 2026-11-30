@@ -21,8 +21,8 @@ split into numbered claims with the evidence numbers each claim cites.
 Judge only from the text supplied. Do not use outside knowledge to decide whether a claim is true; decide \
 whether the cited excerpt states or directly implies it.
 
-1. For every evidence excerpt, rate its relevance to the question itself, regardless of whether the answer \
-used it: "relevant" if it contains information that directly helps answer the question, "partial" if it is \
+1. For every evidence excerpt, including any additional excerpts listed separately, rate its relevance to \
+the question itself, regardless of whether the answer used it: "relevant" if it contains information that directly helps answer the question, "partial" if it is \
 on topic but only tangentially useful, "irrelevant" otherwise.
 2. For every claim, say whether it is factual (asserts something about methods, results or findings) or \
 not (a transition, a caveat about missing evidence, or a restatement of the question). For every \
@@ -86,6 +86,7 @@ class Scores:
     answer_relevance: float
     evidence_coverage: float
     chunk_relevance: dict[int, float]
+    extra_relevance: dict[int, float]
     citation_support: dict[tuple[int, int], tuple[float, str]]
     reasoning: dict[str, str]
 
@@ -110,12 +111,20 @@ def answer_claims(answer: str) -> list[Claim]:
     ]
 
 
-def build_prompt(question: str, evidence: list[EvidenceItem], claims: list[Claim]) -> str:
+def build_prompt(
+    question: str, evidence: list[EvidenceItem], claims: list[Claim], extra: list[EvidenceItem] | None = None
+) -> str:
     claim_lines = "\n".join(
         f"({c.number}) {c.text}  cites: {', '.join(f'[{n}]' for n in c.citations) or 'nothing'}" for c in claims
     )
+    additional = (
+        "\n\nAdditional excerpts (not shown to the assistant; rate their relevance only):\n\n"
+        f"{format_evidence(extra)}"
+        if extra
+        else ""
+    )
     return (
-        f"Question: {question}\n\nEvidence excerpts:\n\n{format_evidence(evidence)}\n\n"
+        f"Question: {question}\n\nEvidence excerpts:\n\n{format_evidence(evidence)}{additional}\n\n"
         f"Answer claims:\n{claim_lines or '(the answer is empty)'}"
     )
 
@@ -125,13 +134,18 @@ def score_judgement(
     evidence_count: int,
     claims: list[Claim],
     invalid_citations: int,
+    extra_count: int = 0,
 ) -> Scores:
     chunk_relevance = {n: 0.0 for n in range(1, evidence_count + 1)}
+    extra_numbers = set(range(evidence_count + 1, evidence_count + extra_count + 1))
+    extra_relevance: dict[int, float] = {}
     chunk_reasons = []
     for item in judgement.chunks:
         if item.evidence in chunk_relevance:
             chunk_relevance[item.evidence] = RELEVANCE[item.relevance]
             chunk_reasons.append(f"[{item.evidence}] {item.relevance}: {item.reason}")
+        elif item.evidence in extra_numbers:
+            extra_relevance[item.evidence] = RELEVANCE[item.relevance]
     relevance_values = list(chunk_relevance.values())
 
     judged_claims = {c.claim: c for c in judgement.claims}
@@ -159,6 +173,7 @@ def score_judgement(
         answer_relevance=judgement.answer_relevance / 4,
         evidence_coverage=sum(covered) / len(covered) if covered else 0.0,
         chunk_relevance=chunk_relevance,
+        extra_relevance=extra_relevance,
         citation_support=citation_support,
         reasoning={
             "retrieval": " | ".join(chunk_reasons),
@@ -175,29 +190,57 @@ def score_judgement(
     )
 
 
+def clear_judgements(record: QueryRecord) -> None:
+    record.evaluation = None
+    for retrieved in record.retrieved:
+        retrieved.judged_relevance = None
+    for citation in record.citations:
+        citation.support = None
+        citation.verdict_reason = None
+
+
 class SelfEvaluator:
     def __init__(self, llm: LLMClient):
         self.llm = llm
 
-    def evaluate(self, question: str, answer: str, evidence: list[EvidenceItem], invalid_citations: int) -> Scores:
+    def evaluate(
+        self,
+        question: str,
+        answer: str,
+        evidence: list[EvidenceItem],
+        invalid_citations: int,
+        extra: list[EvidenceItem] | None = None,
+    ) -> Scores:
         claims = answer_claims(answer)
-        judgement = self.llm.structured(SYSTEM_PROMPT, build_prompt(question, evidence, claims), EvaluationJudgement)
-        return score_judgement(judgement, len(evidence), claims, invalid_citations)
+        prompt = build_prompt(question, evidence, claims, extra)
+        judgement = self.llm.structured(SYSTEM_PROMPT, prompt, EvaluationJudgement)
+        return score_judgement(judgement, len(evidence), claims, invalid_citations, len(extra or []))
 
-    def __call__(self, session: Session, record: QueryRecord, evidence: list[EvidenceItem]) -> None:
+    def __call__(
+        self,
+        session: Session,
+        record: QueryRecord,
+        evidence: list[EvidenceItem],
+        extra: list[EvidenceItem] | None = None,
+    ) -> None:
         started = time.perf_counter()
         try:
-            scores = self.evaluate(record.text, record.answer or "", evidence, len(record.invalid_citations or []))
+            scores = self.evaluate(
+                record.text, record.answer or "", evidence, len(record.invalid_citations or []), extra
+            )
         except Exception as exc:
             logger.warning("self-evaluation failed for query %s: %s", record.id, exc)
             record.error = f"evaluation failed: {type(exc).__name__}: {exc}"[:2000]
             record.evaluation_ms = (time.perf_counter() - started) * 1000
+            clear_judgements(record)
             return
 
+        if record.error and record.error.startswith("evaluation failed"):
+            record.error = None
         number_to_chunk = {item.number: item.chunk_id for item in evidence}
         for retrieved in record.retrieved:
-            number = retrieved.rank
-            retrieved.judged_relevance = scores.chunk_relevance.get(number)
+            source = scores.extra_relevance if retrieved.explored else scores.chunk_relevance
+            retrieved.judged_relevance = source.get(retrieved.rank)
         claims = answer_claims(record.answer or "")
         claim_index = {c.number - 1: c.number for c in claims}
         for citation in record.citations:

@@ -8,3 +8,4 @@ pymupdf==1.25.1
 fastembed==0.8.1
 chromadb==1.5.9
 anthropic==1.11.0
+numpy>=1.26

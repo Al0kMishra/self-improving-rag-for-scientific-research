@@ -11,10 +11,10 @@ router = APIRouter(prefix="/papers", tags=["papers"])
 
 def paper_detail(paper: Paper, include_chunks: bool) -> PaperDetail:
     detail = PaperDetail.model_validate(
-        {**{c.name: getattr(paper, c.name) for c in Paper.__table__.columns}, "chunk_count": len(paper.chunks)}
+        {**{c.name: getattr(paper, c.name) for c in Paper.__table__.columns}, "chunk_count": len(paper.active_chunks)}
     )
     if include_chunks:
-        detail.chunks = [ChunkOut.model_validate(chunk) for chunk in paper.chunks]
+        detail.chunks = [ChunkOut.model_validate(chunk) for chunk in paper.active_chunks]
     return detail
 
 

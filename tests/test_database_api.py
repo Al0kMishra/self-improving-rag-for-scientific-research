@@ -83,9 +83,9 @@ def test_metrics_aggregate_by_mode(client, db):
     make_query(db, paper, mode="baseline", scores=uniform_scores(0.4), total_ms=1000)
     make_query(db, paper, mode="baseline", scores=uniform_scores(0.6), total_ms=3000)
     proposed = make_query(db, paper, mode="proposed", scores=uniform_scores(0.9), total_ms=2000)
-    make_query(db, paper, mode="proposed")
+    unevaluated = make_query(db, paper, mode="proposed")
     client.post("/api/feedback", json={"query_id": proposed.id, "rating": 1})
-    client.post("/api/feedback", json={"query_id": proposed.id, "rating": -1})
+    client.post("/api/feedback", json={"query_id": unevaluated.id, "rating": -1})
 
     modes = {m["mode"]: m for m in client.get("/api/metrics").json()["modes"]}
     assert modes["baseline"]["queries"] == 2

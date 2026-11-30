@@ -40,6 +40,7 @@ def build_query_detail(record: QueryRecord) -> QueryDetail:
         llm_model=record.llm_model,
         error=record.error,
         weights=Weights(alpha=record.alpha, beta=record.beta, gamma=record.gamma),
+        ranker_model_id=record.ranker_model_id,
         latency=Latency(
             retrieval_ms=record.retrieval_ms,
             generation_ms=record.generation_ms,
@@ -66,9 +67,12 @@ def build_query_detail(record: QueryRecord) -> QueryDetail:
                 similarity=item.similarity,
                 judged_relevance=item.judged_relevance,
                 cited=item.chunk_id in cited_ids,
+                features=item.features,
             )
             for item in record.retrieved
+            if not item.explored
         ],
+        explored=sum(1 for item in record.retrieved if item.explored),
         citations=[
             CitationOut(
                 marker=citation.marker,

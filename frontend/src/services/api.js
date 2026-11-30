@@ -49,4 +49,9 @@ export const api = {
     request(`/improvement/history${queryString({ experiment_run: experimentRun, limit })}`),
   experiments: () => request("/experiments"),
   experimentCycles: (run) => request(`/experiments/${encodeURIComponent(run)}/cycles`),
+  ranker: (experimentRun) => request(`/ranker${queryString({ experiment_run: experimentRun })}`),
+  trainRanker: (experimentRun) => post("/ranker/train", { experiment_run: experimentRun ?? null, force: false }),
+  activateRanker: (id) => post(`/ranker/models/${id}/activate`, {}),
+  deactivateRanker: (experimentRun) =>
+    request(`/ranker/deactivate${queryString({ experiment_run: experimentRun })}`, { method: "POST" }),
 };

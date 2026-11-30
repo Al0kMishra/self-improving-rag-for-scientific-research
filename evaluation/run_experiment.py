@@ -2,6 +2,7 @@ import argparse
 import csv
 import json
 import logging
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -33,6 +34,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--test-limit", type=int, default=None, help="use only the first N paraphrases")
     parser.add_argument("--output", type=Path, default=ROOT / "evaluation" / "results")
     return parser.parse_args()
+
+
+SECRET_SETTINGS = {"llm_api_key", "evaluator_api_key"}
+
+
+def git_commit() -> str | None:
+    try:
+        result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
 
 
 def already_done(session, run, text, mode, cycle, phase) -> bool:
@@ -131,6 +143,10 @@ def main() -> None:
                     "initial_weights": [settings.alpha_init, settings.beta_init, settings.gamma_init],
                     "weight_bounds": [settings.weight_min, settings.weight_max],
                     "learning_rate": settings.weight_learning_rate,
+                    "exploration_per_query": settings.exploration_per_query,
+                    "ranker_enabled": settings.ranker_enabled,
+                    "git_commit": git_commit(),
+                    "settings": settings.model_dump(mode="json", exclude=SECRET_SETTINGS),
                 },
             )
             session.add(run)

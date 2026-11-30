@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime
 
 from sqlalchemy import JSON, CheckConstraint, ForeignKey, String, Text, UniqueConstraint
@@ -35,6 +36,10 @@ class Paper(Base):
         back_populates="paper", cascade="all, delete-orphan", order_by="Chunk.chunk_index"
     )
 
+    @property
+    def active_chunks(self) -> list["Chunk"]:
+        return [chunk for chunk in self.chunks if not chunk.superseded]
+
 
 class Chunk(Base):
     __tablename__ = "chunks"
@@ -50,9 +55,15 @@ class Chunk(Base):
     page: Mapped[int | None]
     text: Mapped[str] = mapped_column(Text)
     source: Mapped[str] = mapped_column(String(16))
+    superseded: Mapped[bool] = mapped_column(default=False, server_default="0")
 
     paper: Mapped[Paper] = relationship(back_populates="chunks")
 
     @staticmethod
     def make_id(paper_id: str, chunk_index: int) -> str:
         return f"{paper_id}#{chunk_index}"
+
+    @staticmethod
+    def content_id(paper_id: str, source: str, section: str | None, text: str) -> str:
+        digest = hashlib.sha1(f"{source}\x1f{section or ''}\x1f{text}".encode()).hexdigest()[:16]
+        return f"{paper_id}#{digest}"

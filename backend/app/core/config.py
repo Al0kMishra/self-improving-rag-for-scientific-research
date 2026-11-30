@@ -83,6 +83,8 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(0.0, ge=0, le=1)
     llm_max_tokens: int = Field(16000, ge=256)
     llm_timeout_seconds: float = Field(300.0, gt=0)
+    llm_max_attempts: int = Field(6, ge=1, le=12)
+    llm_backoff_seconds: float = Field(2.0, ge=0)
     evaluator_provider: Provider | None = None
     evaluator_model: str | None = None
     evaluator_api_key: SecretStr | None = None
@@ -106,11 +108,30 @@ class Settings(BaseSettings):
     self_refine_max_retries: int = Field(1, ge=0, le=3)
     self_refine_min_groundedness: float = Field(0.75, ge=0, le=1)
     self_refine_min_coverage: float = Field(0.60, ge=0, le=1)
+    feedback_half_life_days: float | None = Field(180.0, gt=0)
+    experiment_duplicate_similarity: float | None = Field(0.97, gt=0, le=1)
+
+    exploration_per_query: int = Field(2, ge=0, le=10)
+    exploration_seed: int = 13
+    ranker_enabled: bool = True
+    ranker_min_examples: int = Field(60, ge=10)
+    ranker_min_queries: int = Field(8, ge=4)
+    ranker_retrain_every: int = Field(20, ge=1)
+    ranker_cv_folds: int = Field(4, ge=2, le=10)
+    ranker_l2: float = Field(1.0, ge=0)
+    ranker_promotion_margin: float = Field(0.005, ge=0, le=0.5)
+    ranker_promotion_confidence: float = Field(0.95, ge=0.5, lt=1)
+    ranker_max_ips_weight: float = Field(5.0, ge=1)
+    ranker_feedback_weight: float = Field(2.0, gt=0)
 
     @model_validator(mode="after")
     def check_consistency(self) -> "Settings":
         if self.chunk_overlap_chars >= self.chunk_size_chars:
             raise ValueError("chunk_overlap_chars must be smaller than chunk_size_chars")
+        if self.experiment_duplicate_similarity is not None and (
+            self.experiment_duplicate_similarity <= self.feedback_similarity_threshold
+        ):
+            raise ValueError("experiment_duplicate_similarity must exceed feedback_similarity_threshold")
         if self.retrieval_top_k > self.retrieval_candidate_pool:
             raise ValueError("retrieval_top_k cannot exceed retrieval_candidate_pool")
         if not self.weight_min < self.weight_max:

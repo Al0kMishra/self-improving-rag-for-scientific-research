@@ -32,6 +32,7 @@ class QueryRecord(Base):
     uncited_claims: Mapped[int] = mapped_column(default=0)
     total_claims: Mapped[int] = mapped_column(default=0)
     llm_model: Mapped[str | None] = mapped_column(String(128))
+    ranker_model_id: Mapped[int | None] = mapped_column(ForeignKey("ranker_models.id", ondelete="SET NULL"))
     error: Mapped[str | None] = mapped_column(Text)
 
     alpha: Mapped[float]
@@ -76,6 +77,9 @@ class RetrievedChunk(Base):
     feedback_score: Mapped[float]
     final_score: Mapped[float]
     judged_relevance: Mapped[float | None]
+    features: Mapped[dict[str, float] | None] = mapped_column(JSON)
+    explored: Mapped[bool] = mapped_column(default=False, server_default="0")
+    propensity: Mapped[float] = mapped_column(default=1.0, server_default="1.0")
 
     query: Mapped[QueryRecord] = relationship(back_populates="retrieved")
     chunk: Mapped[Chunk] = relationship()

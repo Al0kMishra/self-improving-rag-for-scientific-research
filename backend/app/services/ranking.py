@@ -1,6 +1,6 @@
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from app.services.weights import RankingWeights
@@ -29,6 +29,8 @@ class ScoredChunk:
     recency: float
     feedback: float
     final: float
+    features: dict[str, float] = field(default_factory=dict)
+    learned: float | None = None
 
 
 def recency_score(published_at: datetime, now: datetime, half_life_days: float) -> float:

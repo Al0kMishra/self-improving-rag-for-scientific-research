@@ -10,6 +10,7 @@ from app.services.indexer import Indexer
 from app.services.llm import LLMClient, build_llm
 from app.services.paper_retrieval import PaperRetriever
 from app.services.query_pipeline import QueryPipeline
+from app.services.ranker import RankerTrainer
 from app.services.retrieval_pipeline import RetrievalPipeline
 from app.services.vector_store import VectorStore
 
@@ -25,6 +26,7 @@ class Services:
     llm: LLMClient | None
     query_pipeline: QueryPipeline | None
     adapter: WeightAdapter
+    trainer: RankerTrainer
 
 
 def build_services(
@@ -41,6 +43,7 @@ def build_services(
     retrieval = RetrievalPipeline(settings, paper_retriever, document_processor, indexer, vector_store, embedder)
     llm = llm or build_llm(settings)
     adapter = WeightAdapter(settings)
+    trainer = RankerTrainer(settings)
     query_pipeline = None
     if llm is not None:
         if evaluator_llm is not None:
@@ -49,7 +52,9 @@ def build_services(
             judge = build_llm(settings, settings.evaluator_endpoint)
         else:
             judge = llm
-        query_pipeline = QueryPipeline(settings, retrieval, AnswerGenerator(llm), SelfEvaluator(judge), adapter)
+        query_pipeline = QueryPipeline(
+            settings, retrieval, AnswerGenerator(llm), SelfEvaluator(judge), adapter, trainer
+        )
     return Services(
         paper_retriever=paper_retriever,
         document_processor=document_processor,
@@ -60,4 +65,5 @@ def build_services(
         llm=llm,
         query_pipeline=query_pipeline,
         adapter=adapter,
+        trainer=trainer,
     )

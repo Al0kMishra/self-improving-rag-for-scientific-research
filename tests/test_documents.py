@@ -5,7 +5,7 @@ import pymupdf
 import pytest
 
 from app.core.config import Settings
-from app.models import Paper
+from app.models import Chunk, Paper
 from app.services.chunking import chunk_blocks, split_long
 from app.services.document_processor import DocumentProcessor
 from app.services.pdf_extractor import (
@@ -160,10 +160,13 @@ def test_processor_extracts_full_text(db, tmp_path, sample_pdf):
     assert paper.text_status == "extracted"
     assert paper.chunks[0].source == "abstract"
     assert {c.section for c in paper.chunks if c.source == "pdf"} == {"1 Introduction", "2 Method", "3 Results"}
-    assert [c.id for c in paper.chunks][:2] == ["2501.00001#0", "2501.00001#1"]
+    first_ids = [c.id for c in paper.chunks]
+    assert first_ids[0] == Chunk.content_id("2501.00001", "abstract", "Abstract", paper.chunks[0].text)
+    assert [c.chunk_index for c in paper.chunks] == list(range(len(first_ids)))
     assert (settings.pdf_dir / pdf_filename("2501.00001", "v1")).exists()
     doc_processor.process(db, paper, want_full_text=True)
     assert len(calls) == 1
+    assert [c.id for c in paper.chunks] == first_ids
 
 
 def test_processor_falls_back_to_abstract(db, tmp_path):
@@ -200,3 +203,39 @@ def test_fetcher_rejects_oversized(tmp_path):
     )))
     with pytest.raises(PdfFetchError):
         fetcher.fetch("2501.00001", "v1", "https://arxiv.org/pdf/2501.00001v1")
+
+
+def test_reprocessing_a_cited_paper_keeps_history(db, tmp_path, sample_pdf):
+    from tests.factories import make_query
+
+    pdf_bytes = sample_pdf.read_bytes()
+    doc_processor, _ = processor(tmp_path, lambda r: httpx.Response(200, content=pdf_bytes))
+    paper = make_paper()
+    db.add(paper)
+    db.commit()
+    assert doc_processor.process(db, paper, want_full_text=False) is False
+    abstract_id = paper.chunks[0].id
+    make_query(db, paper)
+    paper.abstract = "A revised abstract that changes the abstract chunk."
+    db.commit()
+
+    assert doc_processor.process(db, paper, want_full_text=True) is True
+    active = paper.active_chunks
+    assert abstract_id not in {c.id for c in active}
+    assert {c.source for c in active} == {"abstract", "pdf"}
+    assert [c.chunk_index for c in active] == list(range(len(active)))
+    retired = db.get(Chunk, abstract_id)
+    assert retired.superseded and retired.chunk_index < 0
+
+
+def test_reprocessing_drops_unreferenced_chunks(db, tmp_path):
+    doc_processor, _ = processor(tmp_path, lambda r: httpx.Response(404))
+    paper = make_paper()
+    db.add(paper)
+    db.commit()
+    doc_processor.process(db, paper, want_full_text=False)
+    old_id = paper.chunks[0].id
+    paper.abstract = "Different abstract text."
+    doc_processor.process(db, paper, want_full_text=False)
+    assert db.get(Chunk, old_id) is None
+    assert len(paper.chunks) == 1

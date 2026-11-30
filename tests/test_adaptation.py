@@ -100,17 +100,46 @@ def test_adapter_ignores_baseline_and_scopes_runs(services, db, settings):
     assert current_weights(db, settings) == RankingWeights(0.7, 0.15, 0.15)
 
 
-def test_feedback_triggers_update(client, db):
+def test_chunk_feedback_triggers_update(client, db):
     paper = make_paper(db, chunk_texts=("a", "b", "c"))
     record = make_query(db, paper, scores=uniform_scores(0.5), cited=(0,))
     for item, recency in zip(record.retrieved, (0.9, 0.2, 0.1)):
         item.recency_score = recency
         item.judged_relevance = 0.5
     db.commit()
-    client.post("/api/feedback", json={"query_id": record.id, "rating": 1})
+    client.post("/api/feedback", json={"query_id": record.id, "rating": 1, "chunk_id": record.retrieved[0].chunk_id})
     history = client.get("/api/improvement/history").json()
     assert history["snapshots"][-1]["trigger"] == "feedback"
     assert history["current"]["beta"] > 0.15
+
+
+def test_answer_feedback_is_stored_but_does_not_move_weights(client, db):
+    paper = make_paper(db, chunk_texts=("a", "b", "c"))
+    record = make_query(db, paper, scores=uniform_scores(0.5), cited=(0,))
+    for item, recency in zip(record.retrieved, (0.9, 0.2, 0.1)):
+        item.recency_score = recency
+        item.judged_relevance = 0.5
+    db.commit()
+    assert client.post("/api/feedback", json={"query_id": record.id, "rating": -1}).status_code == 201
+    history = client.get("/api/improvement/history").json()
+    assert [s["trigger"] for s in history["snapshots"]] == ["init"]
+
+
+def test_repeated_feedback_is_deduplicated(client, db):
+    paper = make_paper(db, chunk_texts=("a", "b", "c"))
+    record = make_query(db, paper, scores=uniform_scores(0.5), cited=(0,))
+    for item, recency in zip(record.retrieved, (0.9, 0.2, 0.1)):
+        item.recency_score = recency
+        item.judged_relevance = 0.5
+    db.commit()
+    payload = {"query_id": record.id, "rating": 1, "chunk_id": record.retrieved[0].chunk_id}
+    for _ in range(3):
+        client.post("/api/feedback", json=payload)
+    triggers = [s["trigger"] for s in client.get("/api/improvement/history").json()["snapshots"]]
+    assert triggers.count("feedback") == 1
+    client.post("/api/feedback", json={**payload, "rating": -1})
+    detail = client.get(f"/api/query/{record.id}").json()
+    assert [(f["chunk_id"], f["rating"]) for f in detail["feedback"]] == [(payload["chunk_id"], -1)]
 
 
 def test_alpha_min_and_prior_prevent_semantic_collapse():

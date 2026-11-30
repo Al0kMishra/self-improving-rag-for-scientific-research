@@ -107,7 +107,7 @@ def test_anthropic_errors(settings, response, error):
 
 def openai_settings(settings):
     return settings.model_copy(update={"llm_provider": "openai_compatible", "llm_base_url": "http://llm/v1",
-                                       "llm_model": "local"})
+                                       "llm_model": "local", "llm_backoff_seconds": 0})
 
 
 def test_openai_compatible_repairs_invalid_json(settings):
@@ -125,6 +125,26 @@ def test_openai_compatible_repairs_invalid_json(settings):
     assert requests[0]["response_format"] == {"type": "json_object"}
     assert "JSON schema" in requests[0]["messages"][0]["content"]
     assert len(requests[1]["messages"]) == 4
+
+
+def test_openai_compatible_retries_transient_errors(settings):
+    replies = iter([httpx.ConnectError("down"), httpx.Response(503), httpx.Response(429, headers={"retry-after": "0"})])
+
+    def handler(request):
+        reply = next(replies, None)
+        if isinstance(reply, Exception):
+            raise reply
+        if reply is not None:
+            return reply
+        content = json.dumps({"answer": "ok [1]."})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+
+    llm = OpenAICompatibleLLM(openai_settings(settings), http=httpx.Client(transport=httpx.MockTransport(handler)))
+    delays = []
+    llm.sleep = delays.append
+    result = llm.structured("s", "p", GeneratedAnswer)
+    assert result.answer == "ok [1]." and result.insufficient_evidence is False
+    assert len(delays) == 3
 
 
 def test_openai_compatible_http_error(settings):
@@ -222,6 +242,22 @@ def test_evaluation_failure_keeps_answer(rag_client):
     assert body["status"] == "completed"
     assert body["evaluation"] is None
     assert "evaluation failed" in body["error"]
+
+
+def test_failed_reevaluation_does_not_keep_stale_scores(rag_client):
+    from app.models import QueryRecord
+    from app.services.evaluation import SelfEvaluator
+
+    body = rag_client.post("/api/query", json={"query": "How does speculative decoding work?"}).json()
+    assert body["evaluation"] is not None
+    with rag_client.app.state.session_factory() as session:
+        record = session.get(QueryRecord, body["id"])
+        SelfEvaluator(ScriptedLLM(LLMError("judge down")))(session, record, [])
+        session.commit()
+    detail = rag_client.get(f"/api/query/{body['id']}").json()
+    assert detail["evaluation"] is None
+    assert all(r["judged_relevance"] is None for r in detail["retrieved"])
+    assert all(c["support"] is None for c in detail["citations"])
 
 
 def test_proposed_queries_adapt_weights_unless_frozen(rag_client):

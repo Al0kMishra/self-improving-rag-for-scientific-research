@@ -186,11 +186,8 @@ class WeightAdapter:
         return update
 
     def on_feedback(self, session: Session, record: QueryRecord, rating: int, chunk_id: str | None) -> Update | None:
-        label = 1.0 if rating > 0 else 0.0
-        if chunk_id is not None:
-            overrides = {chunk_id: label}
-        else:
-            overrides = {citation.chunk_id: label for citation in record.citations}
-        update = self.update(session, record, "feedback", overrides)
+        if chunk_id is None:
+            return None
+        update = self.update(session, record, "feedback", {chunk_id: 1.0 if rating > 0 else 0.0})
         session.commit()
         return update

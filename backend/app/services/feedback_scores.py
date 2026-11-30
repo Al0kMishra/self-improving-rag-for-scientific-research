@@ -1,9 +1,11 @@
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.database import utcnow
 from app.models import Chunk, Citation, Feedback, QueryRecord, RetrievedChunk
 
 EXPLICIT_CHUNK_WEIGHT = 1.0
@@ -30,6 +32,13 @@ def similarity_kernel(similarity: float, threshold: float) -> float:
     if similarity <= threshold:
         return 0.0
     return (similarity - threshold) / (1.0 - threshold)
+
+
+def age_decay(created_at: datetime | None, now: datetime, half_life_days: float | None) -> float:
+    if half_life_days is None or created_at is None:
+        return 1.0
+    age_days = max(0.0, (now - created_at).total_seconds() / 86400)
+    return 0.5 ** (age_days / half_life_days)
 
 
 def learning_queries(session: Session, experiment_run: str | None) -> set[int]:
@@ -128,18 +137,28 @@ def feedback_scores(
     exclude_query_id: int | None = None,
     experiment_run: str | None = None,
     paper_feedback_weight: float = 0.0,
+    half_life_days: float | None = None,
+    duplicate_similarity: float | None = None,
+    now: datetime | None = None,
 ) -> dict[str, float]:
     signals = collect_signals(session, chunk_ids, exclude_query_id, experiment_run)
     if paper_feedback_weight > 0:
         allowed = learning_queries(session, experiment_run) - {exclude_query_id}
         signals.extend(collect_paper_signals(session, chunk_ids, allowed, paper_feedback_weight))
     query_ids = {s.query_id for s in signals}
-    rows = session.execute(select(QueryRecord.id, QueryRecord.embedding).where(QueryRecord.id.in_(query_ids)))
-    embeddings = dict(rows.tuples().all())
-    kernels = {
-        query_id: similarity_kernel(query_similarity(query_vector, embedding), similarity_threshold)
-        for query_id, embedding in embeddings.items()
-    }
+    rows = session.execute(
+        select(QueryRecord.id, QueryRecord.embedding, QueryRecord.created_at).where(QueryRecord.id.in_(query_ids))
+    )
+    now = now or utcnow()
+    kernels = {}
+    for query_id, embedding, created_at in rows:
+        similarity = query_similarity(query_vector, embedding)
+        if duplicate_similarity is not None and similarity >= duplicate_similarity:
+            kernels[query_id] = 0.0
+            continue
+        kernels[query_id] = similarity_kernel(similarity, similarity_threshold) * age_decay(
+            created_at, now, half_life_days
+        )
 
     weighted_sum: dict[str, float] = defaultdict(float)
     total_weight: dict[str, float] = defaultdict(float)

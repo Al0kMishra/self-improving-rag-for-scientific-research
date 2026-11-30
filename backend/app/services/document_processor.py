@@ -1,10 +1,11 @@
 import logging
 from dataclasses import dataclass
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.models import Chunk, Paper
+from app.models import Chunk, Citation, Feedback, Paper, RetrievedChunk
 from app.services.chunking import ChunkDraft, chunk_blocks
 from app.services.pdf_extractor import PdfExtractionError, TextBlock, extract_blocks
 from app.services.pdf_fetcher import PdfFetcher, PdfFetchError
@@ -18,6 +19,51 @@ class ProcessingReport:
     full_text: list[str]
     abstract_only: list[str]
     skipped: list[str]
+
+
+def referenced_chunk_ids(session: Session, chunk_ids: list[str]) -> set[str]:
+    if not chunk_ids:
+        return set()
+    referenced: set[str] = set()
+    for column in (RetrievedChunk.chunk_id, Citation.chunk_id, Feedback.chunk_id):
+        referenced.update(session.scalars(select(column).where(column.in_(chunk_ids)).distinct()))
+    return referenced
+
+
+def replace_chunks(session: Session, paper: Paper, drafts: list[tuple[ChunkDraft, str]]) -> None:
+    wanted: dict[str, tuple[ChunkDraft, str]] = {}
+    for draft, source in drafts:
+        wanted.setdefault(Chunk.content_id(paper.id, source, draft.section, draft.text), (draft, source))
+
+    existing = {chunk.id: chunk for chunk in paper.chunks}
+    referenced = referenced_chunk_ids(session, [cid for cid in existing if cid not in wanted])
+    parked = min([chunk.chunk_index for chunk in paper.chunks] + [0])
+    for chunk in paper.chunks:
+        if chunk.chunk_index >= 0:
+            parked -= 1
+            chunk.chunk_index = parked
+    session.flush()
+
+    for chunk_id, chunk in existing.items():
+        if chunk_id in wanted:
+            continue
+        if chunk_id in referenced:
+            chunk.superseded = True
+        else:
+            paper.chunks.remove(chunk)
+    session.flush()
+
+    for index, (chunk_id, (draft, source)) in enumerate(wanted.items()):
+        chunk = existing.get(chunk_id)
+        if chunk is None:
+            chunk = Chunk(id=chunk_id, text=draft.text)
+            paper.chunks.append(chunk)
+        chunk.chunk_index = index
+        chunk.section = draft.section
+        chunk.page = draft.page
+        chunk.source = source
+        chunk.superseded = False
+    session.flush()
 
 
 class DocumentProcessor:
@@ -58,20 +104,8 @@ class DocumentProcessor:
         elif want_full_text:
             paper.pdf_error = "no PDF link"
 
-        paper.chunks.clear()
+        replace_chunks(session, paper, [(d, "abstract") for d in abstract] + [(d, "pdf") for d in body])
         paper.indexed_model = None
-        session.flush()
-        for index, draft in enumerate(abstract + body):
-            paper.chunks.append(
-                Chunk(
-                    id=Chunk.make_id(paper.id, index),
-                    chunk_index=index,
-                    section=draft.section,
-                    page=draft.page,
-                    text=draft.text,
-                    source="abstract" if index < len(abstract) else "pdf",
-                )
-            )
         paper.text_status = "extracted" if body else "abstract_only"
         session.commit()
         return bool(body)

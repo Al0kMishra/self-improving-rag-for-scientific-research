@@ -10,6 +10,8 @@ from app.services.adaptation import WeightAdapter
 from app.services.citations import map_citations
 from app.services.evaluation import SelfEvaluator
 from app.services.generation import AnswerGenerator, EvidenceItem, GeneratedAnswer
+from app.services.ranker import RankerTrainer
+from app.services.ranking import ScoredChunk
 from app.services.retrieval_pipeline import RetrievalOutcome, RetrievalPipeline
 
 logger = logging.getLogger(__name__)
@@ -17,9 +19,9 @@ logger = logging.getLogger(__name__)
 Mode = Literal["baseline", "proposed"]
 
 
-def build_evidence(outcome: RetrievalOutcome) -> list[EvidenceItem]:
+def evidence_items(outcome: RetrievalOutcome, items: list[ScoredChunk], start: int) -> list[EvidenceItem]:
     evidence = []
-    for number, item in enumerate(outcome.selected, start=1):
+    for number, item in enumerate(items, start=start):
         chunk = outcome.chunks[item.chunk_id]
         evidence.append(
             EvidenceItem(
@@ -36,6 +38,14 @@ def build_evidence(outcome: RetrievalOutcome) -> list[EvidenceItem]:
     return evidence
 
 
+def build_evidence(outcome: RetrievalOutcome) -> list[EvidenceItem]:
+    return evidence_items(outcome, outcome.selected, 1)
+
+
+def build_extra_evidence(outcome: RetrievalOutcome) -> list[EvidenceItem]:
+    return evidence_items(outcome, outcome.explored, len(outcome.selected) + 1)
+
+
 class QueryPipeline:
     def __init__(
         self,
@@ -44,12 +54,14 @@ class QueryPipeline:
         generator: AnswerGenerator,
         evaluator: SelfEvaluator | None = None,
         adapter: WeightAdapter | None = None,
+        trainer: RankerTrainer | None = None,
     ):
         self.settings = settings
         self.retrieval = retrieval
         self.generator = generator
         self.evaluator = evaluator
         self.adapter = adapter
+        self.trainer = trainer
 
     def _store_retrieval(self, session: Session, record: QueryRecord, outcome: RetrievalOutcome) -> None:
         if record.retrieved:
@@ -60,6 +72,9 @@ class QueryPipeline:
         record.embedding = outcome.query_vector
         record.alpha, record.beta, record.gamma = outcome.weights.alpha, outcome.weights.beta, outcome.weights.gamma
         record.retrieval_ms = outcome.timings_ms["total"]
+        record.ranker_model_id = outcome.ranker_model_id
+        rows = [(item, False, 1.0) for item in outcome.selected]
+        rows += [(item, True, outcome.propensity) for item in outcome.explored]
         record.retrieved = [
             RetrievedChunk(
                 chunk_id=item.chunk_id,
@@ -69,9 +84,16 @@ class QueryPipeline:
                 recency_score=item.recency,
                 feedback_score=item.feedback,
                 final_score=item.final,
+                features=item.features or None,
+                explored=explored,
+                propensity=propensity,
             )
-            for rank, item in enumerate(outcome.selected, start=1)
+            for rank, (item, explored, propensity) in enumerate(rows, start=1)
         ]
+
+    def _evaluate(self, session: Session, record: QueryRecord, outcome: RetrievalOutcome, evidence) -> None:
+        if self.evaluator is not None:
+            self.evaluator(session, record, evidence, build_extra_evidence(outcome))
 
     def _apply_generated(
         self, record: QueryRecord, generated: GeneratedAnswer, evidence: list[EvidenceItem]
@@ -154,12 +176,11 @@ class QueryPipeline:
                         exclude_query_id=record.id,
                         experiment_run=experiment_run,
                     )
-                    outcome = self.retrieval.merge(outcome, secondary)
+                    outcome = self.retrieval.merge(session, outcome, secondary)
                     self._store_retrieval(session, record, outcome)
                     evidence = build_evidence(outcome)
                     self._generate(record, evidence)
-                    if self.evaluator is not None:
-                        self.evaluator(session, record, evidence)
+                    self._evaluate(session, record, outcome, evidence)
                     continue
 
             low_grounding = (
@@ -174,8 +195,7 @@ class QueryPipeline:
                 revised = self.generator.revise(record.text, evidence, record.answer or "", critique)
                 record.generation_ms = (record.generation_ms or 0.0) + (time.perf_counter() - started) * 1000
                 self._apply_generated(record, revised, evidence)
-                if self.evaluator is not None:
-                    self.evaluator(session, record, evidence)
+                self._evaluate(session, record, outcome, evidence)
                 continue
             break
 
@@ -205,10 +225,11 @@ class QueryPipeline:
         )
         session.add(record)
         session.commit()
+        explore = self.settings.exploration_per_query if mode == "proposed" and learn else 0
         try:
             outcome = self.retrieval.run(
                 session, record.text, mode, max_results, recency_days,
-                exclude_query_id=record.id, experiment_run=experiment_run,
+                exclude_query_id=record.id, experiment_run=experiment_run, explore=explore,
             )
             self._store_retrieval(session, record, outcome)
             evidence = build_evidence(outcome)
@@ -216,8 +237,7 @@ class QueryPipeline:
             record.status = "completed"
             record.total_ms = (time.perf_counter() - started) * 1000
             session.commit()
-            if self.evaluator is not None:
-                self.evaluator(session, record, evidence)
+            self._evaluate(session, record, outcome, evidence)
             try:
                 self._self_refine(session, record, outcome, evidence, max_results, recency_days, experiment_run)
             except Exception as exc:
@@ -226,6 +246,8 @@ class QueryPipeline:
                 self.adapter.update(session, record, "evaluation")
             record.total_ms = (time.perf_counter() - started) * 1000
             session.commit()
+            if learn and mode == "proposed" and self.trainer is not None:
+                self.trainer.maybe_train(session, experiment_run)
         except Exception as exc:
             session.rollback()
             record = session.get(QueryRecord, record.id)

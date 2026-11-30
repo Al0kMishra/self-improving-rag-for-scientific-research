@@ -112,6 +112,7 @@ def retrieval_change(session: Session, run: str) -> list[RetrievalChange]:
             QueryRecord.mode == "proposed",
             QueryRecord.status == "completed",
             func.coalesce(QueryRecord.phase, "train") == "train",
+            RetrievedChunk.explored.is_not(True),
         )
     )
     top_k: dict[int, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
