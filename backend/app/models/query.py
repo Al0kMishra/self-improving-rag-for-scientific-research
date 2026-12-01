@@ -42,6 +42,7 @@ class QueryRecord(Base):
     retrieval_ms: Mapped[float | None]
     generation_ms: Mapped[float | None]
     evaluation_ms: Mapped[float | None]
+    audit_ms: Mapped[float | None]
     total_ms: Mapped[float | None]
 
     experiment_run: Mapped[str | None] = mapped_column(String(64), index=True)
@@ -56,6 +57,9 @@ class QueryRecord(Base):
         back_populates="query", cascade="all, delete-orphan", order_by=lambda: [Citation.claim_index, Citation.marker]
     )
     evaluation: Mapped["Evaluation | None"] = relationship(
+        back_populates="query", cascade="all, delete-orphan", uselist=False
+    )
+    audit: Mapped["AuditEvaluation | None"] = relationship(
         back_populates="query", cascade="all, delete-orphan", uselist=False
     )
     feedback: Mapped[list["Feedback"]] = relationship(

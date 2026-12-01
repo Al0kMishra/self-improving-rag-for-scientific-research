@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -13,6 +14,7 @@ AI_ML_CATEGORIES = ["cs.AI", "cs.LG", "cs.CL", "cs.CV", "cs.NE", "stat.ML"]
 
 
 Provider = Literal["anthropic", "openai_compatible"]
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,44 @@ class LLMEndpoint:
     @property
     def label(self) -> str:
         return f"{self.provider}:{self.model}"
+
+
+def is_local(base_url: str | None) -> bool:
+    return bool(base_url) and (urlparse(base_url).hostname or "") in LOCAL_HOSTS
+
+
+def derive_endpoint(
+    base: LLMEndpoint,
+    provider: Provider | None,
+    model: str | None,
+    api_key: SecretStr | None,
+    base_url: str | None,
+) -> LLMEndpoint:
+    provider = provider or base.provider
+    same_provider = provider == base.provider
+    same_service = same_provider and (not base_url or base_url == base.base_url)
+    return LLMEndpoint(
+        provider=provider,
+        model=model or base.model,
+        api_key=api_key.get_secret_value() if api_key else (base.api_key if same_service else None),
+        base_url=base_url or (base.base_url if same_provider else None),
+    )
+
+
+def check_role(role: str, prefix: str, endpoint: LLMEndpoint, base: LLMEndpoint) -> None:
+    if endpoint.provider == "openai_compatible" and not endpoint.base_url:
+        raise ValueError(f"{prefix}_BASE_URL is required when the {role} uses openai_compatible")
+    if endpoint == base or endpoint.api_key:
+        return
+    if endpoint.provider == "anthropic":
+        if endpoint.provider != base.provider and not os.environ.get("ANTHROPIC_API_KEY"):
+            raise ValueError(f"the {role} uses a different provider, so {prefix}_API_KEY is required")
+        return
+    if endpoint.base_url != base.base_url and base.api_key and not is_local(endpoint.base_url):
+        raise ValueError(
+            f"the {role} uses a different service ({endpoint.base_url}) than the model it would inherit a key "
+            f"from, so {prefix}_API_KEY is required; the other key is never sent to a different service"
+        )
 
 
 class Settings(BaseSettings):
@@ -89,6 +129,10 @@ class Settings(BaseSettings):
     evaluator_model: str | None = None
     evaluator_api_key: SecretStr | None = None
     evaluator_base_url: str | None = None
+    audit_provider: Provider | None = None
+    audit_model: str | None = None
+    audit_api_key: SecretStr | None = None
+    audit_base_url: str | None = None
 
     alpha_init: float = Field(0.70, ge=0, le=1)
     beta_init: float = Field(0.15, ge=0, le=1)
@@ -150,11 +194,13 @@ class Settings(BaseSettings):
             raise ValueError("alpha_init + beta_init + gamma_init must sum to 1")
         if self.llm_provider == "openai_compatible" and not self.llm_base_url:
             raise ValueError("LLM_BASE_URL is required when LLM_PROVIDER=openai_compatible")
-        evaluator = self.evaluator_endpoint
-        if evaluator.provider == "openai_compatible" and not evaluator.base_url:
-            raise ValueError("EVALUATOR_BASE_URL is required when the evaluator uses openai_compatible")
-        if self.separate_evaluator and self.llm_configured and not evaluator.configured:
-            raise ValueError("the evaluator uses a different provider, so EVALUATOR_API_KEY is required")
+        if self.llm_configured:
+            check_role("evaluator", "EVALUATOR", self.evaluator_endpoint, self.generator_endpoint)
+        audit = self.audit_endpoint
+        if audit is not None:
+            check_role("audit judge", "AUDIT", audit, self.evaluator_endpoint)
+            if audit == self.evaluator_endpoint:
+                raise ValueError("the audit judge must be a different model from the learning judge (EVALUATOR_*)")
         unknown = set(self.arxiv_categories) - set(AI_ML_CATEGORIES)
         if unknown:
             raise ValueError(f"unsupported arXiv categories: {sorted(unknown)}")
@@ -171,15 +217,20 @@ class Settings(BaseSettings):
 
     @property
     def evaluator_endpoint(self) -> LLMEndpoint:
-        generator = self.generator_endpoint
-        provider = self.evaluator_provider or generator.provider
-        same_provider = provider == generator.provider
-        return LLMEndpoint(
-            provider=provider,
-            model=self.evaluator_model or generator.model,
-            api_key=self.evaluator_api_key.get_secret_value() if self.evaluator_api_key
-            else generator.api_key if same_provider else None,
-            base_url=self.evaluator_base_url or (generator.base_url if same_provider else None),
+        return derive_endpoint(
+            self.generator_endpoint,
+            self.evaluator_provider,
+            self.evaluator_model,
+            self.evaluator_api_key,
+            self.evaluator_base_url,
+        )
+
+    @property
+    def audit_endpoint(self) -> LLMEndpoint | None:
+        if not (self.audit_provider or self.audit_model or self.audit_base_url):
+            return None
+        return derive_endpoint(
+            self.evaluator_endpoint, self.audit_provider, self.audit_model, self.audit_api_key, self.audit_base_url
         )
 
     @property

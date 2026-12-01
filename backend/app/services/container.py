@@ -4,7 +4,7 @@ from app.core.config import Settings
 from app.services.adaptation import WeightAdapter
 from app.services.document_processor import DocumentProcessor
 from app.services.embeddings import Embedder, SentenceTransformerEmbedder
-from app.services.evaluation import SelfEvaluator
+from app.services.evaluation import AuditJudge, SelfEvaluator
 from app.services.generation import AnswerGenerator
 from app.services.indexer import Indexer
 from app.services.llm import LLMClient, build_llm
@@ -27,6 +27,7 @@ class Services:
     query_pipeline: QueryPipeline | None
     adapter: WeightAdapter
     trainer: RankerTrainer
+    auditor: AuditJudge | None = None
 
 
 def build_services(
@@ -34,6 +35,7 @@ def build_services(
     embedder: Embedder | None = None,
     llm: LLMClient | None = None,
     evaluator_llm: LLMClient | None = None,
+    audit_llm: LLMClient | None = None,
 ) -> Services:
     embedder = embedder or SentenceTransformerEmbedder(settings)
     vector_store = VectorStore(settings, embedder)
@@ -45,6 +47,11 @@ def build_services(
     adapter = WeightAdapter(settings)
     trainer = RankerTrainer(settings)
     query_pipeline = None
+    auditor = None
+    if audit_llm is None and settings.audit_endpoint is not None:
+        audit_llm = build_llm(settings, settings.audit_endpoint)
+    if audit_llm is not None:
+        auditor = AuditJudge(audit_llm)
     if llm is not None:
         if evaluator_llm is not None:
             judge = evaluator_llm
@@ -53,7 +60,7 @@ def build_services(
         else:
             judge = llm
         query_pipeline = QueryPipeline(
-            settings, retrieval, AnswerGenerator(llm), SelfEvaluator(judge), adapter, trainer
+            settings, retrieval, AnswerGenerator(llm), SelfEvaluator(judge), adapter, trainer, auditor
         )
     return Services(
         paper_retriever=paper_retriever,
@@ -66,4 +73,5 @@ def build_services(
         query_pipeline=query_pipeline,
         adapter=adapter,
         trainer=trainer,
+        auditor=auditor,
     )

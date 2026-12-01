@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.models import Evaluation, QueryRecord
+from app.models import AuditEvaluation, Evaluation, QueryRecord
 from app.services.citations import markers_in, split_claims, strip_markers
 from app.services.generation import EvidenceItem, format_evidence
 from app.services.llm import LLMClient
@@ -270,3 +270,40 @@ class SelfEvaluator:
             record.evaluation.reasoning = scores.reasoning
             record.evaluation.evaluator_model = self.llm.model
         record.evaluation_ms = (time.perf_counter() - started) * 1000
+
+
+class AuditJudge:
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+        self.evaluator = SelfEvaluator(llm)
+
+    @property
+    def model(self) -> str:
+        return self.llm.model
+
+    def __call__(self, record: QueryRecord, evidence: list[EvidenceItem]) -> AuditEvaluation | None:
+        try:
+            scores = self.evaluator.evaluate(
+                record.text, record.answer or "", evidence, len(record.invalid_citations or [])
+            )
+        except Exception as exc:
+            logger.warning("audit evaluation failed for query %s: %s", record.id, exc)
+            record.audit = None
+            return None
+        fields = {
+            "retrieval_precision": scores.retrieval_precision,
+            "retrieval_relevance": scores.retrieval_relevance,
+            "groundedness": scores.groundedness,
+            "citation_accuracy": scores.citation_accuracy,
+            "answer_relevance": scores.answer_relevance,
+            "evidence_coverage": scores.evidence_coverage,
+            "overall": scores.overall,
+            "reasoning": scores.reasoning,
+            "evaluator_model": self.llm.model,
+        }
+        if record.audit is None:
+            record.audit = AuditEvaluation(**fields)
+        else:
+            for name, value in fields.items():
+                setattr(record.audit, name, value)
+        return record.audit

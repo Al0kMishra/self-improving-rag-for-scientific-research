@@ -128,6 +128,20 @@ EVALUATOR_API_KEY=paste-your-gemini-key-here
 
 Any combination works, including Claude for one role (`EVALUATOR_PROVIDER=anthropic`, `EVALUATOR_MODEL=claude-opus-5`, `EVALUATOR_API_KEY=sk-ant-...`). The **System** page shows which model is in each role.
 
+A key is only reused when the judge uses the same provider **and** the same base URL as the writer. If the judge is on a different service, set `EVALUATOR_API_KEY`; startup stops with a clear error otherwise, so one provider's key is never sent to another. Local servers (`localhost`, `127.0.0.1`, `host.docker.internal`) need no key.
+
+#### Setup 3: add an independent audit judge (recommended for experiments)
+
+The learning judge does two jobs: it labels the evidence the system learns from, and it produces the scores. A system can learn to please its own judge, so for reported results add a third model that never teaches the system:
+
+```env
+AUDIT_PROVIDER=anthropic
+AUDIT_MODEL=claude-opus-5
+AUDIT_API_KEY=sk-ant-paste-your-key-here
+```
+
+Empty `AUDIT_` lines are copied from the `EVALUATOR_` lines (with the same key rule as above), and the audit model must differ from the learning judge. Pick a different model family from both the writer and the learning judge. The audit judge only scores answers: its ratings are stored in their own table and are never used as labels, as feedback or for ranker training. `run_experiment.py` uses it on the held-out test by default (`--audit test`, or `--audit all` for every query, `--audit none` to skip), and the API runs it when a query is sent with `"audit": true`.
+
 #### Checking model names
 
 Model names change over time. To list the ones your key can use:
@@ -154,7 +168,7 @@ If port 8000 is already used by another program, pick another one:
 BACKEND_PORT=8100 ./scripts/dev.sh
 ```
 
-Open the **System** page first. Every row should say `ok`. If `llm` says `not configured`, recheck step 3 and restart `dev.sh`.
+Open the **System** page first. Every row should say `ok` (`audit_judge` may say `not configured`; it is optional). If `llm` says `not configured`, recheck step 3 and restart `dev.sh`.
 
 ### Step 5: ask a research question
 
@@ -420,7 +434,7 @@ The protocol:
 
 1. **Warm-up:** every question and paraphrase is retrieved once, so arXiv results, PDFs and embeddings are cached and both systems see identical candidates.
 2. **Training cycles:** each cycle asks every question to the proposed system, which evaluates itself and adapts after every answer. The baseline answers the same questions (it does not learn, so one cycle is enough to measure it; use `--baseline-cycles` to repeat).
-3. **Held-out test:** the paraphrased questions go to both systems with learning frozen (`learn=False`). This measures whether what was learned transfers to new wording rather than memorising the training questions.
+3. **Held-out test:** the paraphrased questions go to both systems with learning frozen (`learn=False`). This measures whether what was learned transfers to new wording rather than memorising the training questions. When an audit judge is configured (Quick start, Setup 3), it scores every test answer as well, and `report.md` puts its baseline-versus-proposed table first, since that judge never produced a label the system learned from.
 
 `run_experiment.py` is resumable (finished steps are skipped) and exports `evaluation/results/<run>/queries.csv` and `summary.json`. `plot_results.py` turns those files into:
 
@@ -451,7 +465,7 @@ Interactive docs at http://localhost:8000/docs.
 
 | method | path | purpose |
 |---|---|---|
-| POST | `/api/query` | run the full pipeline (`mode`: `baseline`/`proposed`, `learn`, `experiment_run`, `cycle`) |
+| POST | `/api/query` | run the full pipeline (`mode`: `baseline`/`proposed`, `learn`, `audit`, `experiment_run`, `cycle`) |
 | GET | `/api/query`, `/api/query/{id}` | recent queries, or one with evidence, citations, evaluation, feedback |
 | POST | `/api/feedback` | 👍/👎 on an answer or one evidence chunk (chunk ratings update the weights and can trigger retraining) |
 | POST | `/api/retrieve` | ranking only, with the score breakdown, no LLM |
@@ -472,7 +486,8 @@ backend/app/
   api/        one router per resource
   core/       settings (validated), SQLite engine, logging
   models/     SQLAlchemy tables: papers, chunks, queries, retrieved_chunks, citations,
-              evaluations, feedback, weight_snapshots, ranker_models, arxiv_search_cache,
+              evaluations, audit_evaluations, feedback, weight_snapshots, ranker_models,
+              arxiv_search_cache,
               experiment_runs
   schemas/    Pydantic request/response models
   services/   one file per pipeline stage (see above); container.py wires them together
@@ -492,7 +507,7 @@ Every setting is an environment variable (see `.env.example`), validated at star
 - **Ranking:** `ALPHA_INIT`, `BETA_INIT`, `GAMMA_INIT` (must sum to 1), `WEIGHT_MIN`, `WEIGHT_MAX`, `RECENCY_HALF_LIFE_DAYS`.
 - **Learning:** `WEIGHT_LEARNING_RATE`, `ADAPTATION_MIN_LABELS`, `FEEDBACK_PRIOR_STRENGTH`, `FEEDBACK_SIMILARITY_THRESHOLD`, `FEEDBACK_HALF_LIFE_DAYS`, `EXPERIMENT_DUPLICATE_SIMILARITY`.
 - **Learned ranker:** `RANKER_ENABLED`, `EXPLORATION_PER_QUERY`, `RANKER_MIN_EXAMPLES`, `RANKER_MIN_QUERIES`, `RANKER_RETRAIN_EVERY`, `RANKER_CV_FOLDS`, `RANKER_L2`, `RANKER_PROMOTION_MARGIN`, `RANKER_PROMOTION_CONFIDENCE`, `RANKER_MAX_IPS_WEIGHT`, `RANKER_FEEDBACK_WEIGHT`.
-- **LLM:** `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_EFFORT`, `LLM_FALLBACKS`, `LLM_MAX_ATTEMPTS`, `LLM_BACKOFF_SECONDS`, `EVALUATOR_MODEL`.
+- **LLM:** `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_EFFORT`, `LLM_FALLBACKS`, `LLM_MAX_ATTEMPTS`, `LLM_BACKOFF_SECONDS`, `EVALUATOR_MODEL`, `AUDIT_MODEL`.
 
 New columns are added to an existing `data/rag.db` automatically at startup, so upgrading does not require a reset.
 
@@ -501,7 +516,7 @@ API keys are only read from the environment and are never returned by any endpoi
 ## Testing and conventions
 
 ```bash
-.venv/bin/pytest                 # 280 tests, no network or LLM needed
+.venv/bin/pytest                 # about 300 tests, no network or LLM needed
 (cd frontend && npm run build)
 ```
 
@@ -510,7 +525,7 @@ Commits follow Conventional Commits, enforced by `.githooks/commit-msg`, and sou
 ## Limitations
 
 - The judge is an LLM, and by default the same model as the generator, so self-evaluation can share the generator's blind spots. Use a separate judge (Quick start, Setup 2) and read the stored reasoning rather than the numbers alone.
-- The learned ranker and the weights are trained on the judge's labels, so they learn what the judge considers relevant. Use a different judge for the experiment's evaluation than for learning, or check against a small set of human labels, before claiming real-world gains.
+- The learned ranker and the weights are trained on the learning judge's labels, so they learn what that judge considers relevant. Report the audit judge's scores (Setup 3), and ideally check against a small set of human labels, before claiming real-world gains.
 - Exploration reaches only candidates in the vector-search pool; evidence that arXiv search or the embedding model never surfaces still cannot be learned.
 - Every retraining is another statistical test, so over many retrainings an occasional model can pass the gate by chance; the registry and rollback exist for that case.
 - The training cycles repeat the same questions; the held-out paraphrase test is what shows transfer.

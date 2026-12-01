@@ -33,10 +33,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--test", choices=["paraphrase", "none"], default="paraphrase")
     parser.add_argument("--test-limit", type=int, default=None, help="use only the first N paraphrases")
     parser.add_argument("--output", type=Path, default=ROOT / "evaluation" / "results")
+    parser.add_argument(
+        "--audit", choices=["test", "all", "none"], default="test",
+        help="which phases the independent audit judge scores (needs AUDIT_MODEL)",
+    )
     return parser.parse_args()
 
 
-SECRET_SETTINGS = {"llm_api_key", "evaluator_api_key"}
+SECRET_SETTINGS = {"llm_api_key", "evaluator_api_key", "audit_api_key"}
+AUDIT_FIELDS = [
+    f"audit_{name}" for name in (
+        "retrieval_precision", "retrieval_relevance", "groundedness", "citation_accuracy",
+        "answer_relevance", "evidence_coverage", "overall",
+    )
+]
 
 
 def git_commit() -> str | None:
@@ -92,6 +102,7 @@ def export(session, settings, run, output: Path) -> Path:
         "retrieval_precision", "retrieval_relevance", "groundedness", "citation_accuracy",
         "answer_relevance", "evidence_coverage", "overall",
         "retrieval_ms", "generation_ms", "evaluation_ms", "total_ms", "citations", "invalid_citations", "error",
+        *AUDIT_FIELDS, "audit_ms",
     ]
     with (folder / "queries.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
@@ -101,6 +112,8 @@ def export(session, settings, run, output: Path) -> Path:
             row = {name: getattr(record, name, None) for name in fields}
             for name in fields[9:16]:
                 row[name] = getattr(evaluation, name) if evaluation else None
+            for name in AUDIT_FIELDS:
+                row[name] = getattr(record.audit, name.removeprefix("audit_")) if record.audit else None
             row["citations"] = len(record.citations)
             row["invalid_citations"] = len(record.invalid_citations or [])
             writer.writerow(row)
@@ -138,6 +151,8 @@ def main() -> None:
                     "test_limit": args.test_limit,
                     "llm": settings.generator_endpoint.label,
                     "evaluator": settings.evaluator_endpoint.label,
+                    "audit_judge": settings.audit_endpoint.label if settings.audit_endpoint else None,
+                    "audit_phases": args.audit if settings.audit_endpoint else "none",
                     "embedding_model": settings.embedding_model,
                     "top_k": settings.retrieval_top_k,
                     "initial_weights": [settings.alpha_init, settings.beta_init, settings.gamma_init],
@@ -161,14 +176,17 @@ def main() -> None:
         for index, (text, mode, cycle, phase, learn) in enumerate(steps, start=1):
             if already_done(session, args.run_id, text, mode, cycle, phase):
                 continue
+            audit = services.auditor is not None and (args.audit == "all" or (args.audit == "test" and phase == "test"))
             record = services.query_pipeline.run(
-                session, text, mode, experiment_run=args.run_id, cycle=cycle, learn=learn, phase=phase
+                session, text, mode, experiment_run=args.run_id, cycle=cycle, learn=learn, phase=phase, audit=audit
             )
             overall = record.evaluation.overall if record.evaluation else None
+            audited = record.audit.overall if record.audit else None
             logger.info(
-                "[%d/%d] %s cycle %d %s: %s overall=%s in %.0fs (elapsed %.0f min)",
+                "[%d/%d] %s cycle %d %s: %s overall=%s audit=%s in %.0fs (elapsed %.0f min)",
                 index, len(steps), phase, cycle, mode, record.status,
                 f"{overall:.3f}" if overall is not None else "n/a",
+                f"{audited:.3f}" if audited is not None else "n/a",
                 (record.total_ms or 0) / 1000, (time.perf_counter() - started) / 60,
             )
 

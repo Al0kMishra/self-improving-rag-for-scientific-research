@@ -43,6 +43,13 @@ def _evaluator_status(settings: Settings, llm: ComponentStatus) -> ComponentStat
     return ComponentStatus(status=llm.status, detail="same model as llm")
 
 
+def _audit_status(settings: Settings) -> ComponentStatus:
+    endpoint = settings.audit_endpoint
+    if endpoint is None:
+        return ComponentStatus(status="not_configured", detail="optional, set AUDIT_MODEL to score experiments independently")
+    return _endpoint_status(endpoint, "AUDIT")
+
+
 def _llm_status(settings: Settings) -> ComponentStatus:
     return _endpoint_status(settings.generator_endpoint, "LLM")
 
@@ -102,6 +109,7 @@ def system_status(
             "embeddings": embeddings,
             "llm": llm,
             "evaluator": _evaluator_status(settings, llm),
+            "audit_judge": _audit_status(settings),
         },
         counts=counts,
         retrieval=RetrievalConfig(

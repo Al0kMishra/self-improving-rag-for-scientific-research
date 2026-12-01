@@ -8,7 +8,7 @@ from app.core.config import Settings
 from app.models import Citation, QueryRecord, RetrievedChunk
 from app.services.adaptation import WeightAdapter
 from app.services.citations import map_citations
-from app.services.evaluation import SelfEvaluator
+from app.services.evaluation import AuditJudge, SelfEvaluator
 from app.services.generation import AnswerGenerator, EvidenceItem, GeneratedAnswer
 from app.services.ranker import RankerTrainer
 from app.services.ranking import ScoredChunk
@@ -38,6 +38,23 @@ def evidence_items(outcome: RetrievalOutcome, items: list[ScoredChunk], start: i
     return evidence
 
 
+def stored_evidence(record: QueryRecord) -> list[EvidenceItem]:
+    shown = sorted((item for item in record.retrieved if not item.explored), key=lambda item: item.rank)
+    return [
+        EvidenceItem(
+            number=number,
+            chunk_id=item.chunk.id,
+            paper_id=item.chunk.paper_id,
+            title=item.chunk.paper.title,
+            year=item.chunk.paper.published_at.year,
+            section=item.chunk.section,
+            page=item.chunk.page,
+            text=item.chunk.text,
+        )
+        for number, item in enumerate(shown, start=1)
+    ]
+
+
 def build_evidence(outcome: RetrievalOutcome) -> list[EvidenceItem]:
     return evidence_items(outcome, outcome.selected, 1)
 
@@ -55,6 +72,7 @@ class QueryPipeline:
         evaluator: SelfEvaluator | None = None,
         adapter: WeightAdapter | None = None,
         trainer: RankerTrainer | None = None,
+        auditor: AuditJudge | None = None,
     ):
         self.settings = settings
         self.retrieval = retrieval
@@ -62,6 +80,7 @@ class QueryPipeline:
         self.evaluator = evaluator
         self.adapter = adapter
         self.trainer = trainer
+        self.auditor = auditor
 
     def _store_retrieval(self, session: Session, record: QueryRecord, outcome: RetrievalOutcome) -> None:
         if record.retrieved:
@@ -152,9 +171,9 @@ class QueryPipeline:
         max_results: int | None,
         recency_days: int | None,
         experiment_run: str | None,
-    ) -> None:
+    ) -> list[EvidenceItem]:
         if record.mode != "proposed" or self.settings.self_refine_max_retries <= 0:
-            return
+            return evidence
         for _ in range(self.settings.self_refine_max_retries):
             low_coverage = (
                 record.evaluation is not None
@@ -198,6 +217,7 @@ class QueryPipeline:
                 self._evaluate(session, record, outcome, evidence)
                 continue
             break
+        return evidence
 
     def run(
         self,
@@ -210,6 +230,7 @@ class QueryPipeline:
         recency_days: int | None = None,
         learn: bool = True,
         phase: str | None = None,
+        audit: bool = False,
     ) -> QueryRecord:
         started = time.perf_counter()
         record = QueryRecord(
@@ -239,15 +260,23 @@ class QueryPipeline:
             session.commit()
             self._evaluate(session, record, outcome, evidence)
             try:
-                self._self_refine(session, record, outcome, evidence, max_results, recency_days, experiment_run)
+                evidence = self._self_refine(
+                    session, record, outcome, evidence, max_results, recency_days, experiment_run
+                )
             except Exception as exc:
                 logger.warning("self-refinement skipped for query %s: %s", record.id, exc)
+                evidence = stored_evidence(record)
             if learn and self.adapter is not None:
                 self.adapter.update(session, record, "evaluation")
             record.total_ms = (time.perf_counter() - started) * 1000
             session.commit()
             if learn and mode == "proposed" and self.trainer is not None:
                 self.trainer.maybe_train(session, experiment_run)
+            if audit and self.auditor is not None:
+                started_audit = time.perf_counter()
+                self.auditor(record, evidence)
+                record.audit_ms = (time.perf_counter() - started_audit) * 1000
+                session.commit()
         except Exception as exc:
             session.rollback()
             record = session.get(QueryRecord, record.id)

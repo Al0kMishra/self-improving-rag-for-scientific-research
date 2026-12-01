@@ -46,6 +46,7 @@ def build_query_detail(record: QueryRecord) -> QueryDetail:
             generation_ms=record.generation_ms,
             evaluation_ms=record.evaluation_ms,
             total_ms=record.total_ms,
+            audit_ms=record.audit_ms,
         ),
         experiment_run=record.experiment_run,
         cycle=record.cycle,
@@ -87,6 +88,7 @@ def build_query_detail(record: QueryRecord) -> QueryDetail:
             for citation in record.citations
         ],
         evaluation=EvaluationOut.model_validate(record.evaluation) if record.evaluation else None,
+        audit=EvaluationOut.model_validate(record.audit) if record.audit else None,
         feedback=[FeedbackOut.model_validate(item) for item in record.feedback],
     )
 
@@ -99,9 +101,11 @@ def run_query(
 ):
     if services.query_pipeline is None:
         raise HTTPException(status_code=503, detail="LLM is not configured, set LLM_API_KEY or LLM_BASE_URL")
+    if payload.audit and services.auditor is None:
+        raise HTTPException(status_code=422, detail="no audit judge configured, set AUDIT_MODEL in .env")
     record = services.query_pipeline.run(
         db, payload.query, payload.mode, payload.experiment_run, payload.cycle,
-        payload.max_results, payload.recency_days, payload.learn,
+        payload.max_results, payload.recency_days, payload.learn, audit=payload.audit,
     )
     detail = build_query_detail(record)
     if record.status == "failed":

@@ -182,8 +182,8 @@ def plot_retrieval_change(summary, folder: Path) -> Path | None:
     return path
 
 
-def paired_test_scores(rows):
-    test = [r for r in rows if r["phase"] == "test" and r["status"] == "completed" and r["overall"]]
+def paired_test_scores(rows, prefix=""):
+    test = [r for r in rows if r["phase"] == "test" and r["status"] == "completed" and r.get(f"{prefix}overall")]
     by_question: dict[str, dict[str, dict]] = {}
     for row in test:
         by_question.setdefault(row["text"], {})[row["mode"]] = row
@@ -201,15 +201,15 @@ def bootstrap_ci(differences, samples=10000, seed=7):
     return means[int(0.025 * samples)], means[int(0.975 * samples)]
 
 
-def plot_test_comparison(rows, folder: Path):
-    pairs = paired_test_scores(rows)
-    if not pairs:
-        return None, {}
+def paired_stats(rows, prefix=""):
+    pairs = paired_test_scores(rows, prefix)
     stats = {}
     for key in (*METRICS, "overall"):
-        baseline = [float(p["baseline"][key]) for p in pairs.values()]
-        proposed = [float(p["proposed"][key]) for p in pairs.values()]
+        baseline = [float(p["baseline"][f"{prefix}{key}"]) for p in pairs.values()]
+        proposed = [float(p["proposed"][f"{prefix}{key}"]) for p in pairs.values()]
         differences = [b - a for a, b in zip(baseline, proposed)]
+        if not differences:
+            continue
         stats[key] = {
             "baseline": mean(baseline),
             "proposed": mean(proposed),
@@ -219,6 +219,24 @@ def plot_test_comparison(rows, folder: Path):
             "losses": sum(d < -1e-9 for d in differences),
             "pairs": len(differences),
         }
+    return stats
+
+
+def stats_table(stats):
+    lines = ["| metric | baseline | proposed | mean diff | 95% bootstrap CI | wins / losses |",
+             "|---|---|---|---|---|---|"]
+    for key, s in stats.items():
+        ci = f"[{s['ci95'][0]:+.3f}, {s['ci95'][1]:+.3f}]" if s["ci95"] else f"n/a (n < {MIN_PAIRS_FOR_CI})"
+        lines.append(f"| {key} | {s['baseline']:.3f} | {s['proposed']:.3f} | {s['difference']:+.3f} | {ci} | "
+                     f"{s['wins']} / {s['losses']} of {s['pairs']} |")
+    return lines
+
+
+def plot_test_comparison(rows, folder: Path):
+    pairs = paired_test_scores(rows)
+    if not pairs:
+        return None, {}
+    stats = paired_stats(rows)
     fig, axes = figure(9, 4.2)
     ax = axes[0][0]
     style(ax, f"Held-out paraphrased questions (n = {len(pairs)}), learning frozen")
@@ -292,14 +310,14 @@ def write_report(summary, rows, stats, charts, folder: Path) -> Path:
         for change in summary["retrieval_change"]:
             lines.append(f"| {change['cycle']} → {change['cycle'] + 1} | "
                          f"{change['mean_topk_jaccard_vs_previous']:.3f} | {change['questions']} |")
+    audit = paired_stats(rows, "audit_") if rows and "audit_overall" in rows[0] else {}
+    if audit:
+        lines += ["", "## Held-out paraphrases scored by the independent audit judge", "",
+                  f"Scored by `{config.get('audit_judge')}`, which never produced labels the system learned from. "
+                  "This is the comparison to report.", "", *stats_table(audit)]
     if stats:
-        lines += ["", "## Held-out paraphrases (paired, learning frozen)", "",
-                  "| metric | baseline | proposed | mean diff | 95% bootstrap CI | wins / losses |",
-                  "|---|---|---|---|---|---|"]
-        for key, s in stats.items():
-            ci = f"[{s['ci95'][0]:+.3f}, {s['ci95'][1]:+.3f}]" if s["ci95"] else f"n/a (n < {MIN_PAIRS_FOR_CI})"
-            lines.append(f"| {key} | {s['baseline']:.3f} | {s['proposed']:.3f} | {s['difference']:+.3f} | {ci} | "
-                         f"{s['wins']} / {s['losses']} of {s['pairs']} |")
+        title = "scored by the learning judge" if audit else "(paired, learning frozen)"
+        lines += ["", f"## Held-out paraphrases {title}", "", *stats_table(stats)]
     failed = [r for r in rows if r["status"] != "completed"]
     lines += ["", "## Run health", "", f"- **Queries:** {len(rows)}", f"- **Failed:** {len(failed)}",
               f"- **Evaluation errors:** {sum(1 for r in rows if (r['error'] or '').startswith('evaluation failed'))}"]

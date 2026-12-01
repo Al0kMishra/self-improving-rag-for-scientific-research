@@ -56,6 +56,7 @@ class Latency(BaseModel):
     generation_ms: float | None
     evaluation_ms: float | None
     total_ms: float | None
+    audit_ms: float | None = None
 
 
 class QueryDetail(BaseModel):
@@ -85,4 +86,5 @@ class QueryDetail(BaseModel):
     explored: int = 0
     citations: list[CitationOut]
     evaluation: EvaluationOut | None
+    audit: EvaluationOut | None = None
     feedback: list[FeedbackOut]
