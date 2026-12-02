@@ -14,6 +14,7 @@ from app.core.config import Settings
 from app.core.database import utcnow
 from app.models import Feedback, QueryRecord, RankerModel, RetrievedChunk
 from app.services.features import FEATURE_NAMES, feature_vector
+from app.services.feedback_scores import not_held_out
 from app.services.weights import current_weights
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,7 @@ class RankerTrainer:
                 QueryRecord.mode == "proposed",
                 QueryRecord.status == "completed",
                 scope_filter(QueryRecord.experiment_run, experiment_run),
+                not_held_out(),
                 RetrievedChunk.features.is_not(None),
             )
             .order_by(RetrievedChunk.id)
