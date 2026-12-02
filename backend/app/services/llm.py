@@ -16,6 +16,23 @@ T = TypeVar("T", bound=BaseModel)
 FALLBACK_MODELS = {"claude-opus-5", "claude-opus-5-5", "claude-fable-5-1"}
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 RETRY_STATUSES = {408, 409, 429, 500, 502, 503, 504, 529}
+FENCED_JSON = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def strip_code_fence(content: str) -> str:
+    match = FENCED_JSON.match(content)
+    return match.group(1) if match else content
+
+
+def failed_json_generation(response: httpx.Response) -> str | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and error.get("code") == "json_validate_failed":
+        return error.get("failed_generation") or ""
+    return None
 
 
 class LLMError(RuntimeError):
@@ -131,6 +148,10 @@ class OpenAICompatibleLLM:
             break
         assert response is not None
         if response.status_code == 400 and self.json_mode:
+            failed = failed_json_generation(response)
+            if failed is not None:
+                logger.info("endpoint could not produce valid JSON in JSON mode, repairing its raw output")
+                return failed
             logger.info("endpoint rejected JSON mode, retrying with the schema in the prompt only")
             self.json_mode = False
             return self._complete(messages)
@@ -149,7 +170,7 @@ class OpenAICompatibleLLM:
         ]
         content = self._complete(messages)
         try:
-            return schema.model_validate_json(content)
+            return schema.model_validate_json(strip_code_fence(content))
         except ValidationError as exc:
             logger.info("structured output invalid, asking the model to repair it: %s", exc.errors()[:3])
             messages += [
@@ -157,7 +178,7 @@ class OpenAICompatibleLLM:
                 {"role": "user", "content": f"That JSON did not match the schema: {exc}. Reply with corrected JSON only."},
             ]
             try:
-                return schema.model_validate_json(self._complete(messages))
+                return schema.model_validate_json(strip_code_fence(self._complete(messages)))
             except ValidationError as second:
                 raise LLMError(f"model output did not match {schema.__name__}: {second}") from second
 

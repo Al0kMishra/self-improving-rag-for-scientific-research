@@ -330,6 +330,40 @@ def test_openai_compatible_falls_back_without_json_mode(settings):
     assert seen == [True, False, False]
 
 
+@pytest.mark.parametrize("fence", ["```json\n{}\n```", "```\n{}\n```", "  ```JSON {} ```  "])
+def test_openai_compatible_accepts_fenced_json(settings, fence):
+    content = fence.replace("{}", json.dumps({"answer": "ok [1].", "insufficient_evidence": False}))
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+
+    llm = OpenAICompatibleLLM(openai_settings(settings), http=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert llm.structured("s", "p", GeneratedAnswer).answer == "ok [1]."
+    assert len(calls) == 1
+
+
+def test_openai_compatible_keeps_json_mode_after_failed_generation(settings):
+    good = json.dumps({"answer": "ok [1].", "insufficient_evidence": False})
+    replies = iter([
+        httpx.Response(400, json={"error": {"code": "json_validate_failed", "failed_generation": f"```json\n{good}\n```"}}),
+        httpx.Response(400, json={"error": {"code": "json_validate_failed"}}),
+        httpx.Response(200, json={"choices": [{"message": {"content": good}, "finish_reason": "stop"}]}),
+    ])
+    seen = []
+
+    def handler(request):
+        seen.append("response_format" in json.loads(request.content))
+        return next(replies)
+
+    llm = OpenAICompatibleLLM(openai_settings(settings), http=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert llm.structured("s", "p", GeneratedAnswer).answer == "ok [1]."
+    assert llm.structured("s", "p", GeneratedAnswer).answer == "ok [1]."
+    assert seen == [True, True, True]
+    assert llm.json_mode
+
+
 def test_single_model_is_shared_by_writer_and_judge(settings):
     single = settings.model_copy(update={"llm_api_key": SecretStr("k")})
     assert not single.separate_evaluator
