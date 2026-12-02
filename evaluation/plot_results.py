@@ -2,8 +2,10 @@ import argparse
 import csv
 import json
 import random
+import re
 from pathlib import Path
 from statistics import mean
+from urllib.parse import urlparse
 
 import matplotlib
 
@@ -282,6 +284,91 @@ def planned_test_pairs(rows) -> int:
     return len({r["text"] for r in rows if r["phase"] == "test"})
 
 
+SIZE_TOKEN = re.compile(r"^\d+(\.\d+)?[bm]$")
+
+
+def judge_model(label):
+    if not label or ":" not in label:
+        return None
+    return label.split(":", 1)[1] or None
+
+
+def model_family(model: str) -> str:
+    tokens = model.lower().split("-")
+    while len(tokens) > 1 and SIZE_TOKEN.match(tokens[-1]):
+        tokens.pop()
+    return "-".join(tokens)
+
+
+def judge_hosts(config) -> tuple[str | None, str | None]:
+    settings = config.get("settings")
+    if not isinstance(settings, dict) or not settings.get("llm_provider"):
+        return None, None
+
+    def host(provider, base_url):
+        if provider == "openai_compatible":
+            return urlparse(base_url).hostname if base_url else None
+        return provider
+
+    writer_provider, writer_base = settings["llm_provider"], settings.get("llm_base_url")
+    learning_provider = settings.get("evaluator_provider") or writer_provider
+    learning_base = settings.get("evaluator_base_url") or (
+        writer_base if learning_provider == writer_provider else None
+    )
+    audit_provider = settings.get("audit_provider") or learning_provider
+    audit_base = settings.get("audit_base_url") or (learning_base if audit_provider == learning_provider else None)
+    return host(learning_provider, learning_base), host(audit_provider, audit_base)
+
+
+def limitations_section(config) -> list[str]:
+    lines = ["", "## Limitations of the independent evaluation", ""]
+    learning, audit = judge_model(config.get("evaluator")), judge_model(config.get("audit_judge"))
+    if audit is None:
+        source = f"`{learning}`" if learning else "an unrecorded model"
+        return lines + [f"No audit judge was recorded for this run, so it has no independent evaluation: every "
+                        f"score in this report comes from the learning judge ({source}), whose labels also "
+                        "trained the proposed system."]
+    learning_host, audit_host = judge_hosts(config)
+
+    def where(host):
+        return f" via `{host}`" if host else ""
+
+    lines += [
+        f"- **Learning judge:** `{learning or 'not recorded'}`{where(learning_host)}",
+        f"- **Audit judge:** `{audit}`{where(audit_host)}",
+        "",
+        "The audit judge never produced labels, feedback or training data for the system, which separates it "
+        "from the learning loop. It is nevertheless not a fully independent evaluator, and the following should "
+        "be taken into account when interpreting its scores:",
+        "",
+        "- It applies the same scoring rubric and prompt as the learning judge, so biases common to that rubric "
+        "or to LLM judges in general can affect both.",
+    ]
+    if learning is None:
+        lines.append("- The learning judge was not recorded in the run metadata, so no claim is made about how the "
+                     "two judges are related.")
+    elif learning == audit:
+        lines.append(f"- Both judges use the same model name (`{audit}`), so the audit adds little independence.")
+    elif model_family(learning) == model_family(audit):
+        lines.append(
+            f"- The two judges are distinct models from the same model family (`{model_family(audit)}`). Models "
+            "from one family often share training data and judging tendencies, so agreement between them is "
+            "weaker evidence than agreement between unrelated models. This reduces the strength of the audit's "
+            "independence; it does not invalidate the audit scores."
+        )
+    else:
+        lines.append("- The model names do not identify a shared model family. This is inferred from the names "
+                     "alone and does not establish that the models are unrelated.")
+    if learning_host and audit_host:
+        if learning_host == audit_host:
+            lines.append(f"- Both judges are served by the same provider (`{audit_host}`). A shared provider does "
+                         "not by itself mean the models are related; it is noted for completeness.")
+    else:
+        lines.append("- The serving provider of at least one judge could not be determined from the run metadata, "
+                     "so no claim is made about whether they share one.")
+    return lines
+
+
 def ranker_section(summary) -> list[str]:
     models = summary.get("ranker_models")
     if models is None:
@@ -327,7 +414,8 @@ def write_report(summary, rows, stats, charts, folder: Path) -> Path:
     if audit:
         lines += ["", "## Held-out paraphrases scored by the independent audit judge", "",
                   f"Scored by `{config.get('audit_judge')}`, which never produced labels the system learned from. "
-                  "This is the comparison to report.", "", *stats_table(audit), *sample_size_note(audit)]
+                  "This is the comparison to report; see the limitations of the independent evaluation below.",
+                  "", *stats_table(audit), *sample_size_note(audit)]
         if audit["overall"]["pairs"] < planned:
             lines += ["", f"Only {audit['overall']['pairs']} of {planned} held-out questions have audit scores "
                           "for both systems; the rest are excluded from this table."]
@@ -338,6 +426,7 @@ def write_report(summary, rows, stats, charts, folder: Path) -> Path:
             lines += [f"Scored by `{config.get('evaluator')}`, the same judge whose labels trained the proposed "
                       "system, so it is not independent of the learning loop.", ""]
         lines += [*stats_table(stats), *sample_size_note(stats)]
+    lines += limitations_section(config)
     lines += ranker_section(summary)
     lines += [
         "",

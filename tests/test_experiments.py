@@ -236,6 +236,52 @@ def test_report_states_sample_size_ranker_status_and_recovered_failures(experime
     assert "No model was promoted" in report and "| #" in report and "rejected: gain below 0.005" in report
     assert "**Failed attempts:** 1 (1 later succeeded on resume)" in report
     assert report.index("## Learned ranker") < report.index("## Mean learning-judge scores per cycle")
+    assert "No audit judge was recorded for this run" in report
+    assert report.index("## Limitations of the independent evaluation") < report.index("## Learned ranker")
+
+
+GROQ_URL = "https://api.groq.com/openai/v1"
+
+
+def judge_config(evaluator, audit, settings):
+    return {"evaluator": evaluator, "audit_judge": audit, "settings": settings}
+
+
+def test_limitations_disclose_same_family_judges():
+    text = "\n".join(load_plotter().limitations_section(judge_config(
+        "openai_compatible:openai/gpt-oss-20b", "openai_compatible:openai/gpt-oss-120b",
+        {"llm_provider": "openai_compatible", "llm_base_url": GROQ_URL},
+    )))
+    assert "## Limitations of the independent evaluation" in text
+    assert "`openai/gpt-oss-20b` via `api.groq.com`" in text and "`openai/gpt-oss-120b` via `api.groq.com`" in text
+    assert "distinct models from the same model family (`openai/gpt-oss`)" in text
+    assert "reduces the strength of the audit's independence" in text and "does not invalidate" in text
+    assert "does not by itself mean the models are related" in text
+    assert "not a fully independent evaluator" in text
+    assert "completely independent" not in text and "fully independent evaluator" not in text.replace("not a fully", "")
+
+
+def test_limitations_for_different_family_judges_make_no_family_claim():
+    text = "\n".join(load_plotter().limitations_section(judge_config(
+        "openai_compatible:gemini-3.5-flash", "anthropic:claude-opus-5",
+        {"llm_provider": "openai_compatible", "llm_base_url": GROQ_URL,
+         "evaluator_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+         "audit_provider": "anthropic"},
+    )))
+    assert "do not identify a shared model family" in text and "does not establish that the models are unrelated" in text
+    assert "same model family" not in text and "same provider" not in text
+    assert "`claude-opus-5` via `anthropic`" in text and "generativelanguage.googleapis.com" in text
+    assert "not a fully independent evaluator" in text
+
+
+def test_limitations_avoid_claims_without_metadata():
+    plotter = load_plotter()
+    no_audit = "\n".join(plotter.limitations_section({}))
+    assert "No audit judge was recorded" in no_audit and "an unrecorded model" in no_audit
+    assert "same model family" not in no_audit and "provider" not in no_audit
+    unknown = "\n".join(plotter.limitations_section(judge_config(None, "openai_compatible:some-auditor", None)))
+    assert "learning judge was not recorded" in unknown and "could not be determined" in unknown
+    assert "same model family" not in unknown and "same provider" not in unknown and " via " not in unknown
 
 
 def test_bootstrap_ci_brackets_the_mean():
