@@ -217,6 +217,27 @@ def test_export_is_utf8_and_includes_ranker_history(experiment, db, settings, tm
     assert model["status"] == "rejected" and model["metrics"] == {"cv_ndcg": 0.8}
 
 
+def test_report_states_sample_size_ranker_status_and_recovered_failures(experiment, db, settings, tmp_path,
+                                                                        monkeypatch):
+    from app.models import RankerModel
+
+    retried = make_query(db, experiment, mode="proposed", status="failed")
+    retried.experiment_run, retried.cycle, retried.phase = "exp", 2, "test"
+    retried.error = "evaluation failed: judge down"
+    db.add(RankerModel(experiment_run="exp", status="rejected", feature_names=[], coefficients=[], intercept=0.0,
+                       feature_means=[], feature_scales=[], examples=60, queries=8,
+                       note="rejected: gain below 0.005", metrics={"cv_ndcg": 0.81, "incumbent_ndcg": 0.8}))
+    db.commit()
+    folder = load_runner().export(db, settings, "exp", tmp_path)
+    monkeypatch.setattr("sys.argv", ["plot_results.py", "exp", "--results", str(tmp_path)])
+    load_plotter().main()
+    report = (folder / "report.md").read_text(encoding="utf-8")
+    assert "n = 1 paired held-out questions" in report and "treat the result as indicative" in report
+    assert "No model was promoted" in report and "| #" in report and "rejected: gain below 0.005" in report
+    assert "**Failed attempts:** 1 (1 later succeeded on resume)" in report
+    assert report.index("## Learned ranker") < report.index("## Mean learning-judge scores per cycle")
+
+
 def test_bootstrap_ci_brackets_the_mean():
     plotter = load_plotter()
     low, high = plotter.bootstrap_ci([0.1, 0.2, 0.3, 0.4, 0.5])
