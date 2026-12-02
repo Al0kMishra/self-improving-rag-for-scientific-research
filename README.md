@@ -226,7 +226,7 @@ Tips for long runs:
 - If it is interrupted, run the same command again. Steps with a learning-judge score are skipped; attempts that failed or that the learning judge never scored are rerun; held-out answers missing an audit score get audited again.
 - Resuming refuses to continue if the models or the protocol (`--cycles`, `--test-limit`, judges, weights and so on) differ from those the run started with, so one result set never mixes configurations. Use a new `--run-id` for every fresh experiment. Each run learns from scratch.
 - Self-refinement is switched off for the experiment regardless of `.env`, so the comparison measures ranking and learning only. Pass `--allow-self-refine` to keep the `.env` value.
-- The warm-up needs arXiv for every question whose search is not cached yet. If arXiv answers `HTTP 403`, your network is temporarily blocked; the run stops before writing any query, and the same command resumes later.
+- The warm-up searches for papers once per question whose search is not cached yet. If the arXiv API refuses requests (for example `HTTP 403`), the search falls back to OpenAlex plus arXiv's official OAI-PMH metadata (see [stage 1](#1-query-analysis-and-live-arxiv-retrieval)); if that also fails, the run stops before writing any query and the same command resumes later. `report.md` lists which source served each question.
 
 ### Run with Docker instead
 
@@ -274,7 +274,7 @@ Run the tests with `.\.venv\Scripts\python.exe -m pytest tests -q`. Any `SELF_RE
 - **`Python 3.11+ is required`:** install a newer Python (step 1), then run `./scripts/setup.sh` again.
 - **`llm: not configured` on the System page:** the key or base URL in `.env` is empty or misspelled. Fix it and restart `dev.sh`.
 - **A question fails with `LLM endpoint returned HTTP 401` or `403`:** the API key is wrong or has no credit.
-- **`arXiv returned HTTP 403`:** the arXiv API is refusing requests from your network, usually a temporary block after many requests. Nothing is stored for the failed query. Wait (often hours) or switch networks; already cached searches keep working.
+- **`arXiv returned HTTP 403`:** the arXiv API is refusing requests from your network. With the default `PAPER_SEARCH_FALLBACK=openalex` the search continues through OpenAlex and arXiv's OAI-PMH service, and the log says so. If the fallback fails too, nothing is cached for that query; wait or switch networks, and already cached searches keep working.
 - **`HTTP 404` or `model not found`:** the model name is not available to your key. List models with the `curl` commands in step 3.
 - **`arXiv returned HTTP 429`:** arXiv is rate limiting you. The system waits and retries by itself; if it keeps happening, wait a few minutes.
 - **The dashboard shows `Backend unreachable`:** the backend is not running, or it runs on a different port than the dashboard expects. Start both with the same `BACKEND_PORT`.
@@ -323,7 +323,15 @@ The question is reduced to up to five keywords (question words and generic resea
 (all:"chain of thought" AND all:llm) AND (cat:cs.AI OR ... OR cat:stat.ML) AND submittedDate:[... TO ...]
 ```
 
-If the strict `AND` query returns too few papers, the system retries with `OR`. Requests are spaced at least 3 seconds apart (arXiv's guideline), retried with exponential backoff that honours `Retry-After`, and every search result is cached in the `arxiv_search_cache` table so repeated questions make no API calls. Paper metadata (title, authors, abstract, dates, categories, arXiv ID, URLs) lives in `papers`.
+If the strict `AND` query returns too few papers, the system retries with `OR`. Requests are spaced at least 3 seconds apart (arXiv's guideline), carry a descriptive User-Agent (`ARXIV_USER_AGENT`), are retried with exponential backoff that honours `Retry-After`, and every search result is cached in the `arxiv_search_cache` table so repeated questions make no API calls. Paper metadata (title, authors, abstract, dates, categories, arXiv ID, URLs) lives in `papers`.
+
+**When the arXiv API is unavailable** (an HTTP 403 block, or errors after every retry), `scholarly_fallback.py` searches instead, unless `PAPER_SEARCH_FALLBACK=none`:
+
+1. [OpenAlex](https://openalex.org) full-text search over works hosted on arXiv, with the same keywords and a publication-date prefilter, supplies candidate arXiv IDs in relevance order.
+2. Each candidate's metadata comes from arXiv's own [OAI-PMH service](https://info.arxiv.org/help/oa/index.html) (`arXivRaw` records): categories, every version with its date, title, authors and abstract. Requests share the 3-second spacing with the API.
+3. Candidates are kept only if they have one of the configured arXiv categories and their first version falls in the recency window, the same filters the API query applies, up to `ARXIV_MAX_RESULTS`.
+
+PDFs are then downloaded from `arxiv.org/pdf` as usual. Each cached search records its `source` (`arxiv_api` or `openalex+arxiv_oai`), visible in `/api/arxiv/search`, in a query's `search_query`, and in an experiment's `summary.json` and `report.md`. An empty or failed fallback search is never cached, so it is retried rather than silently giving a question no papers. The fallback never bypasses an access control: it uses two public metadata services and arXiv's normal PDF links.
 
 ### 2. Full text and chunking
 `pdf_fetcher.py`, `pdf_extractor.py`, `chunking.py`, `document_processor.py`
