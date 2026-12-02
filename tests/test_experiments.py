@@ -240,6 +240,25 @@ def test_report_states_sample_size_ranker_status_and_recovered_failures(experime
     assert report.index("## Limitations of the independent evaluation") < report.index("## Learned ranker")
 
 
+def test_export_and_report_record_paper_search_sources(experiment, db, settings, tmp_path, monkeypatch):
+    import json
+
+    from app.models import ArxivSearchCache
+    from app.services.paper_retrieval import search_cache_key
+
+    db.add(ArxivSearchCache(key=search_cache_key(settings, "What is attention?"), search_query="q",
+                            paper_ids=[], source="openalex+arxiv_oai"))
+    db.commit()
+    folder = load_runner().export(db, settings, "exp", tmp_path)
+    sources = json.loads((folder / "summary.json").read_text(encoding="utf-8"))["paper_sources"]
+    assert sources == {"counts": {"openalex+arxiv_oai": 1}, "by_text": {"What is attention?": "openalex+arxiv_oai"}}
+    monkeypatch.setattr("sys.argv", ["plot_results.py", "exp", "--results", str(tmp_path)])
+    load_plotter().main()
+    report = (folder / "report.md").read_text(encoding="utf-8")
+    assert "## Paper retrieval sources" in report and "**openalex+arxiv_oai:** 1 of 1 question texts" in report
+    assert "both systems saw an identical corpus" in report and "- `openalex+arxiv_oai`: What is attention?" in report
+
+
 GROQ_URL = "https://api.groq.com/openai/v1"
 
 

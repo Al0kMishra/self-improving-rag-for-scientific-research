@@ -9,4 +9,5 @@ class ArxivSearchResponse(BaseModel):
     search_query: str
     from_cache: bool
     api_calls: int
+    source: str
     papers: list[PaperSummary]

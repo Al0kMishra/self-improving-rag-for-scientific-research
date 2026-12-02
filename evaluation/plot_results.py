@@ -369,6 +369,34 @@ def limitations_section(config) -> list[str]:
     return lines
 
 
+FALLBACK_DESCRIPTION = (
+    "OpenAlex full-text search restricted to arXiv-hosted works, with every candidate's metadata (categories, "
+    "submission date, versions, abstract) taken from arXiv's official OAI-PMH service and filtered by the same "
+    "arXiv categories and recency window as the arXiv API search"
+)
+
+
+def paper_sources_section(summary) -> list[str]:
+    sources = summary.get("paper_sources")
+    if not sources or not sources.get("counts"):
+        return []
+    counts = sources["counts"]
+    total = sum(counts.values())
+    lines = ["", "## Paper retrieval sources", "",
+             *[f"- **{source}:** {count} of {total} question texts" for source, count in sorted(counts.items())]]
+    others = {s for s in counts if s != "arxiv_api"}
+    if others:
+        lines += ["", "Each question text's paper search ran once, during the warm-up, and baseline and proposed "
+                      "modes read the same cached paper list, so both systems saw an identical corpus. Searches "
+                      "marked `openalex+arxiv_oai` were made when the arXiv API refused requests, using "
+                      f"{FALLBACK_DESCRIPTION}. A different search engine can rank candidates differently from "
+                      "the arXiv API, so those questions' corpora may differ from what the arXiv API would have "
+                      "returned.", "", "Texts not served by the arXiv API:", "",
+                  *[f"- `{source}`: {text}" for text, source in sources.get("by_text", {}).items()
+                    if source != "arxiv_api"]]
+    return lines
+
+
 def ranker_section(summary) -> list[str]:
     models = summary.get("ranker_models")
     if models is None:
@@ -427,6 +455,7 @@ def write_report(summary, rows, stats, charts, folder: Path) -> Path:
                       "system, so it is not independent of the learning loop.", ""]
         lines += [*stats_table(stats), *sample_size_note(stats)]
     lines += limitations_section(config)
+    lines += paper_sources_section(summary)
     lines += ranker_section(summary)
     lines += [
         "",

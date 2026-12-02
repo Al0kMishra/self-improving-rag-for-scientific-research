@@ -30,5 +30,6 @@ def search_arxiv(
         search_query=result.search_query,
         from_cache=result.from_cache,
         api_calls=result.api_calls,
+        source=result.source,
         papers=[PaperSummary.model_validate(p) for p in result.papers],
     )

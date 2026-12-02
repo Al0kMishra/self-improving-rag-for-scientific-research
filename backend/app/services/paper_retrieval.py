@@ -10,8 +10,10 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.core.database import utcnow
 from app.models import ArxivSearchCache, Paper
-from app.services.arxiv_client import ArxivClient, ArxivPaper, build_search_query
+from app.models.search_cache import ARXIV_API_SOURCE
+from app.services.arxiv_client import ArxivClient, ArxivError, ArxivPaper, ArxivSearchResult, build_search_query
 from app.services.query_analysis import AnalyzedQuery, analyze_query
+from app.services.scholarly_fallback import OpenAlexArxivSearch
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,7 @@ class RetrievalResult:
     papers: list[Paper]
     from_cache: bool
     api_calls: int
+    source: str = ARXIV_API_SOURCE
 
 
 def cache_key(keywords: list[str], categories: list[str], max_results: int, recency_days: int | None) -> str:
@@ -48,10 +51,30 @@ def upsert_paper(session: Session, data: ArxivPaper) -> Paper:
     return paper
 
 
+def search_cache_key(settings: Settings, text: str, max_results: int | None = None,
+                     recency_days: int | None = None) -> str | None:
+    query = analyze_query(text, settings.arxiv_max_keywords)
+    if not query.keywords:
+        return None
+    return cache_key(query.keywords, settings.arxiv_categories, max_results or settings.arxiv_max_results,
+                     recency_days or settings.arxiv_recency_days)
+
+
+def search_source(session: Session, settings: Settings, text: str) -> str | None:
+    key = search_cache_key(settings, text)
+    entry = session.get(ArxivSearchCache, key) if key else None
+    return entry.source if entry else None
+
+
+def default_fallback(settings: Settings):
+    return OpenAlexArxivSearch(settings) if settings.paper_search_fallback == "openalex" else None
+
+
 class PaperRetriever:
-    def __init__(self, settings: Settings, client: ArxivClient | None = None):
+    def __init__(self, settings: Settings, client: ArxivClient | None = None, fallback=None):
         self.settings = settings
         self.client = client or ArxivClient(settings)
+        self.fallback = fallback if fallback is not None else (None if client is not None else default_fallback(settings))
 
     def _cached(self, session: Session, key: str) -> list[Paper] | None:
         entry = session.get(ArxivSearchCache, key)
@@ -84,8 +107,30 @@ class PaperRetriever:
         cached = self._cached(session, key)
         if cached is not None:
             entry = session.get(ArxivSearchCache, key)
-            return RetrievalResult(query, entry.search_query or strict, cached, from_cache=True, api_calls=0)
+            return RetrievalResult(query, entry.search_query or strict, cached, from_cache=True, api_calls=0,
+                                   source=entry.source or ARXIV_API_SOURCE)
 
+        try:
+            result, search_query, api_calls = self._search_api(query, categories, recency_days, max_results, strict)
+            source = ARXIV_API_SOURCE
+        except ArxivError as exc:
+            if self.fallback is None:
+                raise
+            logger.warning("arXiv API unavailable (%s), searching through %s", exc, self.fallback.name)
+            result = self._search_fallback(query, categories, recency_days, max_results, exc)
+            search_query, api_calls, source = f"{self.fallback.name}: {query.normalized}", 1, self.fallback.name
+
+        papers = [upsert_paper(session, item) for item in result.papers]
+        entry = session.get(ArxivSearchCache, key) or ArxivSearchCache(key=key)
+        entry.search_query = search_query
+        entry.paper_ids = [p.id for p in papers]
+        entry.fetched_at = utcnow()
+        entry.source = source
+        session.merge(entry)
+        session.commit()
+        return RetrievalResult(query, search_query, papers, from_cache=False, api_calls=api_calls, source=source)
+
+    def _search_api(self, query, categories, recency_days, max_results, strict) -> tuple[ArxivSearchResult, str, int]:
         search_query = strict
         result = self.client.search(search_query, max_results)
         api_calls = 1
@@ -97,12 +142,14 @@ class PaperRetriever:
             result.papers.extend(p for p in relaxed.papers if p.id not in seen)
             result.papers = result.papers[:max_results]
             logger.info("strict arXiv query returned too few results, relaxed to OR")
+        return result, search_query, api_calls
 
-        papers = [upsert_paper(session, item) for item in result.papers]
-        entry = session.get(ArxivSearchCache, key) or ArxivSearchCache(key=key)
-        entry.search_query = search_query
-        entry.paper_ids = [p.id for p in papers]
-        entry.fetched_at = utcnow()
-        session.merge(entry)
-        session.commit()
-        return RetrievalResult(query, search_query, papers, from_cache=False, api_calls=api_calls)
+    def _search_fallback(self, query, categories, recency_days, max_results, api_error) -> ArxivSearchResult:
+        try:
+            result = self.fallback.search(query.keywords, categories, recency_days, max_results)
+        except ArxivError as exc:
+            raise ArxivError(f"{api_error}; fallback {self.fallback.name} also failed: {exc}") from exc
+        if not result.papers:
+            raise ArxivError(f"{api_error}; fallback {self.fallback.name} found no matching arXiv papers, "
+                             "nothing was cached")
+        return result

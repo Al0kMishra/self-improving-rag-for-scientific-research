@@ -108,6 +108,18 @@ def parse_feed(xml_text: str) -> ArxivSearchResult:
     return ArxivSearchResult(total_results=total, papers=papers)
 
 
+_slot_lock = threading.Lock()
+_last_slot = [0.0]
+
+
+def wait_for_arxiv_slot(delay_seconds: float) -> None:
+    with _slot_lock:
+        remaining = delay_seconds - (time.monotonic() - _last_slot[0])
+        if remaining > 0:
+            time.sleep(remaining)
+        _last_slot[0] = time.monotonic()
+
+
 def _term(keyword: str) -> str:
     words = keyword.replace("-", " ").split()
     return f'all:"{" ".join(words)}"' if len(words) > 1 else f"all:{words[0]}"
@@ -132,9 +144,6 @@ def build_search_query(
 
 
 class ArxivClient:
-    _lock = threading.Lock()
-    _last_request = 0.0
-
     def __init__(self, settings: Settings, http: httpx.Client | None = None):
         self.settings = settings
         self.http = http or httpx.Client(
@@ -151,12 +160,7 @@ class ArxivClient:
         return self.settings.arxiv_backoff_seconds * 2 ** (attempt - 1)
 
     def _wait_for_slot(self) -> None:
-        with ArxivClient._lock:
-            elapsed = time.monotonic() - ArxivClient._last_request
-            delay = self.settings.arxiv_request_delay_seconds - elapsed
-            if delay > 0:
-                time.sleep(delay)
-            ArxivClient._last_request = time.monotonic()
+        wait_for_arxiv_slot(self.settings.arxiv_request_delay_seconds)
 
     def search(self, search_query: str, max_results: int) -> ArxivSearchResult:
         params = {
