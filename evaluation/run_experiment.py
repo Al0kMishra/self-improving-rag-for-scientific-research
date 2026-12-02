@@ -18,6 +18,7 @@ from app.core.database import create_db_engine, create_session_factory, utcnow  
 from app.models import Evaluation, ExperimentRun, QueryRecord, RankerModel, create_tables  # noqa: E402
 from app.services.container import build_services  # noqa: E402
 from app.services.experiments import experiment_cycles  # noqa: E402
+from app.services.paper_retrieval import search_source  # noqa: E402
 from app.services.query_pipeline import stored_evidence  # noqa: E402
 from app.services.weights import ensure_initial_snapshot  # noqa: E402
 
@@ -168,6 +169,17 @@ def run_step(session, services, args, step) -> QueryRecord:
     return record
 
 
+def paper_sources(session, settings, records) -> dict:
+    by_text = {}
+    for record in records:
+        if record.text not in by_text:
+            by_text[record.text] = search_source(session, settings, record.text) or "unknown"
+    counts: dict[str, int] = {}
+    for source in by_text.values():
+        counts[source] = counts.get(source, 0) + 1
+    return {"counts": counts, "by_text": by_text}
+
+
 def ranker_history(session, run) -> list[dict]:
     models = session.scalars(
         select(RankerModel).where(RankerModel.experiment_run == run).order_by(RankerModel.id)
@@ -239,6 +251,7 @@ def export(session, settings, run, output: Path) -> Path:
     run_row = session.get(ExperimentRun, run)
     summary["config"] = run_row.config if run_row else {}
     summary["ranker_models"] = ranker_history(session, run)
+    summary["paper_sources"] = paper_sources(session, settings, records)
     (folder / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return folder
 
