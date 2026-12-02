@@ -16,6 +16,7 @@ def settings(tmp_path):
         arxiv_request_delay_seconds=0,
         arxiv_backoff_seconds=0,
         pdf_download_delay_seconds=0,
+        paper_search_fallback="none",
     )
     settings.ensure_dirs()
     return settings
