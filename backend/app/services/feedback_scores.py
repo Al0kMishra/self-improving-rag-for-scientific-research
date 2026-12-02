@@ -2,7 +2,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.database import utcnow
@@ -41,11 +41,20 @@ def age_decay(created_at: datetime | None, now: datetime, half_life_days: float 
     return 0.5 ** (age_days / half_life_days)
 
 
+HELD_OUT_PHASE = "test"
+
+
+def not_held_out():
+    return or_(QueryRecord.phase.is_(None), QueryRecord.phase != HELD_OUT_PHASE)
+
+
 def learning_queries(session: Session, experiment_run: str | None) -> set[int]:
     scope = QueryRecord.experiment_run.is_(None) if experiment_run is None else (
         QueryRecord.experiment_run == experiment_run
     )
-    stmt = select(QueryRecord.id).where(QueryRecord.mode == "proposed", QueryRecord.status == "completed", scope)
+    stmt = select(QueryRecord.id).where(
+        QueryRecord.mode == "proposed", QueryRecord.status == "completed", scope, not_held_out()
+    )
     return set(session.scalars(stmt))
 
 

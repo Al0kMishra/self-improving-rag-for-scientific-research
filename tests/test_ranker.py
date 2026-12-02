@@ -97,6 +97,41 @@ def test_section_features():
     assert values["section_method"] == 1.0 and values["recency_x_intent"] == 0.4
 
 
+def test_held_out_test_queries_never_become_training_examples(db, settings):
+    seed_training_data(db, questions=4, experiment_run="exp")
+    trainer = RankerTrainer(settings)
+    train_examples = len(trainer.collect_examples(db, "exp"))
+    for record in db.query(QueryRecord).filter(QueryRecord.experiment_run == "exp").limit(2):
+        record.phase = "test"
+    db.commit()
+    remaining = trainer.collect_examples(db, "exp")
+    assert len(remaining) == train_examples // 2
+    test_ids = {r.id for r in db.query(QueryRecord).filter(QueryRecord.phase == "test")}
+    assert not {e.query_id for e in remaining} & test_ids
+
+
+def test_held_out_test_labels_do_not_feed_the_feedback_memory(db, settings):
+    paper = make_paper(db, "2501.07777", ("target chunk",))
+    chunk_id = paper.chunks[0].id
+    vector = [1.0, 0.0]
+
+    def judged(phase):
+        record = QueryRecord(text=f"{phase} question", mode="proposed", status="completed", alpha=0.7, beta=0.15,
+                             gamma=0.15, experiment_run="exp", phase=phase, embedding=vector)
+        record.retrieved = [RetrievedChunk(chunk_id=chunk_id, rank=1, similarity=0.9, semantic_score=0.9,
+                                           recency_score=0.5, feedback_score=0.5, final_score=0.9,
+                                           judged_relevance=1.0)]
+        db.add(record)
+        db.commit()
+
+    judged("test")
+    scores = feedback_scores(db, [chunk_id], [0.9, 0.1], 2.0, 0.3, experiment_run="exp")
+    assert scores[chunk_id] == pytest.approx(0.5)
+    judged("train")
+    scores = feedback_scores(db, [chunk_id], [0.9, 0.1], 2.0, 0.3, experiment_run="exp")
+    assert scores[chunk_id] > 0.5
+
+
 def test_trainer_waits_for_enough_data(db, settings):
     seed_training_data(db, questions=2)
     report = RankerTrainer(settings).train(db, None)

@@ -128,6 +128,38 @@ def test_client_gives_up_on_client_error(fast_settings):
         client.search("all:rag", 5)
 
 
+def test_client_identifies_itself(fast_settings):
+    assert ArxivClient(fast_settings).http.headers["user-agent"] == fast_settings.arxiv_user_agent
+
+
+def test_blocked_network_fails_fast_with_a_clear_message(fast_settings):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(403)
+
+    client = ArxivClient(fast_settings, httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ArxivError, match="refusing requests from this network"):
+        client.search("all:rag", 5)
+    assert len(calls) == 1
+
+
+def test_arxiv_outage_marks_the_query_failed_without_caching(fast_settings, services, db):
+    from app.models import ArxivSearchCache, QueryRecord
+    from app.services.query_pipeline import QueryPipeline
+    from app.services.generation import AnswerGenerator
+    from tests.fakes import ScriptedLLM
+
+    blocked = ArxivClient(fast_settings, httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(403))))
+    services.retrieval.paper_retriever = PaperRetriever(fast_settings, blocked)
+    pipeline = QueryPipeline(fast_settings, services.retrieval, AnswerGenerator(ScriptedLLM({"answer": "x"})))
+    record = pipeline.run(db, "How does retrieval augmented generation work?", "proposed", experiment_run="exp")
+    assert record.status == "failed" and "HTTP 403" in record.error
+    assert db.query(ArxivSearchCache).count() == 0
+    assert db.query(QueryRecord).filter(QueryRecord.status == "completed").count() == 0
+
+
 def test_retriever_caches_results(client, db, fast_settings):
     fake = FakeClient([paper("2501.00001"), paper("2501.00002")])
     retriever = PaperRetriever(fast_settings, fake)

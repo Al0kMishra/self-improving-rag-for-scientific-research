@@ -23,6 +23,13 @@ class ArxivError(RuntimeError):
     pass
 
 
+def blocked_message(status: int) -> str:
+    if status == 403:
+        return ("arXiv returned HTTP 403: the arXiv API is refusing requests from this network, usually a "
+                "temporary rate-limit block; wait and retry later, nothing was stored")
+    return f"arXiv returned HTTP {status}"
+
+
 @dataclass
 class ArxivPaper:
     id: str
@@ -130,7 +137,11 @@ class ArxivClient:
 
     def __init__(self, settings: Settings, http: httpx.Client | None = None):
         self.settings = settings
-        self.http = http or httpx.Client(timeout=settings.arxiv_timeout_seconds, follow_redirects=True)
+        self.http = http or httpx.Client(
+            timeout=settings.arxiv_timeout_seconds,
+            follow_redirects=True,
+            headers={"User-Agent": settings.arxiv_user_agent},
+        )
         self.max_attempts = settings.arxiv_max_attempts
 
     def _backoff(self, attempt: int, response: httpx.Response | None) -> float:
@@ -166,7 +177,7 @@ class ArxivClient:
             else:
                 if response.status_code == 200:
                     return parse_feed(response.text)
-                last_error = ArxivError(f"arXiv returned HTTP {response.status_code}")
+                last_error = ArxivError(blocked_message(response.status_code))
                 if response.status_code not in RETRY_STATUSES:
                     break
             if attempt == self.max_attempts:

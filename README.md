@@ -27,14 +27,14 @@ You need three tools. Check what you already have:
 
 ```bash
 git --version        # any version
-python3 --version    # 3.11 or newer
+python3 --version    # 3.11, 3.12 or 3.13
 node --version       # 20 or newer
 ```
 
 Install anything missing:
 
 - **Git:** https://git-scm.com/downloads
-- **Python 3.11+:** https://www.python.org/downloads (on macOS `brew install python@3.12` also works)
+- **Python 3.11 to 3.13:** https://www.python.org/downloads (on macOS `brew install python@3.12` also works). CI runs 3.11 and the suite is also run on 3.13; Python 3.14 is not tested with the pinned dependencies, so do not create the virtual environment with it.
 - **Node.js 20+:** https://nodejs.org (the LTS version)
 
 On Windows, the simplest route is [Docker](#run-with-docker-instead) or WSL (`wsl --install`, then follow these steps inside Ubuntu). Manual Windows commands are under [Windows without Docker](#windows-without-docker).
@@ -43,14 +43,14 @@ On Windows, the simplest route is [Docker](#run-with-docker-instead) or WSL (`ws
 
 ```bash
 git clone https://github.com/Al0kMishra/self-improving-rag-for-scientific-research.git
-cd self-improving-rag
+cd self-improving-rag-for-scientific-research
 ./scripts/setup.sh
 ```
 
 `setup.sh` does everything once:
 
 1. copies `.env.example` to `.env` (your private settings file, never committed)
-2. creates a Python environment in `.venv` and installs the backend libraries (PyTorch, ChromaDB, PyMuPDF and so on, about 1 GB)
+2. creates a Python environment in `.venv` and installs the backend libraries (FastEmbed with ONNX Runtime, ChromaDB, PyMuPDF and so on)
 3. installs the dashboard's Node packages
 4. downloads the embedding model (about 90 MB)
 5. turns on the commit message check
@@ -168,6 +168,12 @@ If port 8000 is already used by another program, pick another one:
 BACKEND_PORT=8100 ./scripts/dev.sh
 ```
 
+On Windows PowerShell the same is:
+
+```powershell
+$env:BACKEND_PORT = "8100"; .\scripts\dev.ps1
+```
+
 Open the **System** page first. Every row should say `ok` (`audit_judge` may say `not configured`; it is optional). If `llm` says `not configured`, recheck step 3 and restart `dev.sh`.
 
 ### Step 5: ask a research question
@@ -205,13 +211,22 @@ That small run (6 questions, 2 cycles, 3 held-out paraphrases, about 24 LLM-back
 .venv/bin/python evaluation/plot_results.py full-run
 ```
 
+On Windows PowerShell:
+
+```powershell
+.\.venv\Scripts\python.exe evaluation\run_experiment.py --run-id full-run --cycles 3 --test-limit 12
+.\.venv\Scripts\python.exe evaluation\plot_results.py full-run
+```
+
 That is 120 queries, about 1 to 2 hours depending on the provider and rate limits. Results land in `evaluation/results/<run-id>/` (`report.md`, charts, CSV) and appear on the dashboard's **Experiments** page.
 
 Tips for long runs:
 
 - Keep the laptop awake and the lid open. On macOS, `caffeinate -i .venv/bin/python evaluation/run_experiment.py ...` stops idle sleep.
-- If it is interrupted, run the same command again: finished steps are skipped.
-- Use a new `--run-id` for every fresh experiment. Each run learns from scratch.
+- If it is interrupted, run the same command again. Steps with a learning-judge score are skipped; attempts that failed or that the learning judge never scored are rerun; held-out answers missing an audit score get audited again.
+- Resuming refuses to continue if the models or the protocol (`--cycles`, `--test-limit`, judges, weights and so on) differ from those the run started with, so one result set never mixes configurations. Use a new `--run-id` for every fresh experiment. Each run learns from scratch.
+- Self-refinement is switched off for the experiment regardless of `.env`, so the comparison measures ranking and learning only. Pass `--allow-self-refine` to keep the `.env` value.
+- The warm-up needs arXiv for every question whose search is not cached yet. If arXiv answers `HTTP 403`, your network is temporarily blocked; the run stops before writing any query, and the same command resumes later.
 
 ### Run with Docker instead
 
@@ -229,27 +244,37 @@ In PowerShell, from the project folder:
 
 ```powershell
 copy .env.example .env
-py -3.11 -m venv .venv
-.venv\Scripts\python -m pip install -r backend\requirements-dev.txt
-.venv\Scripts\python scripts\download_models.py
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+.\.venv\Scripts\python.exe scripts\download_models.py
 cd frontend; npm install; cd ..
+git config core.hooksPath .githooks
 ```
 
-Then run the two servers in two terminals:
+`py -3.11` or `py -3.12` work too; avoid 3.14. Start both servers with one command:
 
 ```powershell
-cd backend; ..\.venv\Scripts\uvicorn app.main:app --port 8000
+.\scripts\dev.ps1
+```
+
+or run them in two terminals:
+
+```powershell
+cd backend; ..\.venv\Scripts\uvicorn.exe app.main:app --port 8000
 ```
 
 ```powershell
 cd frontend; npm run dev
 ```
 
+Run the tests with `.\.venv\Scripts\python.exe -m pytest tests -q`. Any `SELF_REFINE_*` or other setting exported in your shell overrides `.env`, so clear stray ones first (`Remove-Item Env:SELF_REFINE_MAX_RETRIES -ErrorAction SilentlyContinue`).
+
 ### Troubleshooting
 
 - **`Python 3.11+ is required`:** install a newer Python (step 1), then run `./scripts/setup.sh` again.
 - **`llm: not configured` on the System page:** the key or base URL in `.env` is empty or misspelled. Fix it and restart `dev.sh`.
-- **A question fails with `HTTP 401` or `403`:** the API key is wrong or has no credit.
+- **A question fails with `LLM endpoint returned HTTP 401` or `403`:** the API key is wrong or has no credit.
+- **`arXiv returned HTTP 403`:** the arXiv API is refusing requests from your network, usually a temporary block after many requests. Nothing is stored for the failed query. Wait (often hours) or switch networks; already cached searches keep working.
 - **`HTTP 404` or `model not found`:** the model name is not available to your key. List models with the `curl` commands in step 3.
 - **`arXiv returned HTTP 429`:** arXiv is rate limiting you. The system waits and retries by itself; if it keeps happening, wait a few minutes.
 - **The dashboard shows `Backend unreachable`:** the backend is not running, or it runs on a different port than the dashboard expects. Start both with the same `BACKEND_PORT`.
@@ -415,11 +440,11 @@ Learning is **scoped**: weights, signals and ranker models belong to either the 
 | arXiv retrieval, PDFs, chunks, embeddings | same | same |
 | ranking | semantic only (α = 1, β = γ = 0) | learned ranker when one is promoted, otherwise α·semantic + β·recency + γ·feedback |
 | generation and citation mapping | same | same |
-| self-refinement (query reformulation, answer revision) | no | yes |
+| self-refinement (query reformulation, answer revision) | no | yes in the app, off in `run_experiment.py` unless `--allow-self-refine` |
 | self-evaluation | yes, to measure it | yes, plus exploration labels |
 | learns from evaluation and feedback | no | yes |
 
-Both modes share the arXiv cache, so in an experiment they see the same candidate papers. Ranking is not the only difference: self-refinement also runs only in proposed mode. To measure the ranker alone, set `SELF_REFINE_MAX_RETRIES=0` for the run.
+Both modes share the arXiv cache, so in an experiment they see the same candidate papers. In the app, self-refinement also runs only in proposed mode, which would confound the comparison, so `run_experiment.py` turns it off and records `self_refine_max_retries` in the run configuration.
 
 ## Experiments
 
@@ -434,16 +459,16 @@ The protocol:
 
 1. **Warm-up:** every question and paraphrase is retrieved once, so arXiv results, PDFs and embeddings are cached and both systems see identical candidates.
 2. **Training cycles:** each cycle asks every question to the proposed system, which evaluates itself and adapts after every answer. The baseline answers the same questions (it does not learn, so one cycle is enough to measure it; use `--baseline-cycles` to repeat).
-3. **Held-out test:** the paraphrased questions go to both systems with learning frozen (`learn=False`). This measures whether what was learned transfers to new wording rather than memorising the training questions. When an audit judge is configured (Quick start, Setup 3), it scores every test answer as well, and `report.md` puts its baseline-versus-proposed table first, since that judge never produced a label the system learned from.
+3. **Held-out test:** the paraphrased questions go to both systems with learning frozen (`learn=False`): no exploration, no weight updates, no ranker training. Test-phase queries are also excluded from every learning signal, so the learning judge's labels on one test answer never reach the feedback memory or the ranker's training set for another. This measures whether what was learned transfers to new wording rather than memorising the training questions. When an audit judge is configured (Quick start, Setup 3), it scores every test answer as well, and `report.md` puts its baseline-versus-proposed table first, since that judge never produced a label the system learned from.
 
-`run_experiment.py` is resumable (finished steps are skipped) and exports `evaluation/results/<run>/queries.csv` and `summary.json`. `plot_results.py` turns those files into:
+`run_experiment.py` is resumable (see the tips in Quick start, step 7) and exports `evaluation/results/<run>/queries.csv` (UTF-8) and `summary.json`, which also lists every ranker model trained in the run. `plot_results.py` turns those files into:
 
 - `metrics_by_cycle.png`: the six metrics per cycle, proposed against the baseline.
 - `weights.png`: α, β, γ for every proposed-mode query in order.
 - `retrieval_change.png`: top-k overlap (Jaccard) with the previous cycle, the direct measure that retrieval behaviour changed.
 - `test_comparison.png`: held-out paraphrases, baseline against proposed.
 - `latency.png`: mean time per stage.
-- `report.md`: the same numbers as tables, plus paired differences with 95% bootstrap intervals and win/loss counts on the held-out set.
+- `report.md`: in this order, the held-out comparison scored by the audit judge, the same comparison scored by the learning judge, the learned-ranker history (promoted or rejected and why), the configuration, per-cycle learning-judge scores, weights, retrieval change and run health. Each held-out table gives paired differences, 95% percentile-bootstrap intervals over questions, win/loss counts and a note on the sample size; with 12 pairs the intervals are approximate.
 
 Every number comes from stored query records. Nothing in `evaluation/results/` is written by hand. The same per-cycle aggregates are served at `GET /api/experiments/{run}/cycles` for the dashboard.
 
